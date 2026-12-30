@@ -137,7 +137,7 @@ const FEATS=[
 ['server','Server and health checks','Clean shutdown, request logs, groot\'s response format, and the React files served from disk.',0],
 ['config','Settings from the environment','groot\'s variable names, plus the settings page. Refuses unsafe defaults in production.',0],
 ['db','Database and migrations','SQLite. We write a small migrator that keeps shared and app migrations in separate lists.',0],
-['auth','Sign-in, sessions and first-run setup','Works with groot\'s login and setup pages, and limits repeated attempts. Passwords are hashed on worker threads.',0],
+['auth','Sign-in, sessions and first-run setup','Works with groot\'s login and setup pages, and limits repeated attempts. Every request runs on a worker, so a slow password hash holds up nobody.',0],
 ['passkey','Passkeys','Blood has the signature check and the CBOR reader. We write the WebAuthn rules around them and test against a virtual authenticator.',0],
 ['keys','API keys','For scripts and agents, stored as hashes, as in groot-go.',0],
 ['ui','React interface','groot\'s components, app layout and settings pages, copied unchanged as groot-go does.',0],
@@ -271,7 +271,7 @@ const PKG=[`Package {
 const SPIKES=[
 ['Install Blood 0.0.27 and build in Docker','Passed. It built in Debian for generic processors, and the 123 MB image answered requests.','Nothing.'],
 ['Answer in groot\'s format','Passed with a workaround. Blood\'s generated routes drop an error\'s own code and message unless the route fails with http.Answered.','Shared code gives every route one error helper.'],
-['Log in without freezing the server','Passed on the fallback. On the main thread, one slow login held up a health check. On workers, four at once left the slowest health check at 0.5 ms.','Workers do hashing only. Blood does not let them share the database connection.'],
+['Log in without freezing the server','Passed on the fallback. On the main thread, one slow login held up a health check. On workers, four at once left the slowest health check at 0.5 ms.','Every request now runs on a worker and shares the database pool. 8,432 writes and 5,650 reads under load all succeeded; the slowest 1% took 18.6 ms or more.'],
 ['Kill the server during writes, 100 times','Passed. All 31,595 confirmed writes were there, and the official SQLite library found no damage. This does not cover a power cut.','Turn on full flushing in production.'],
 ['Use a tagged package from a second repository','Passed. A second project locked the tag and used two shared packages. I used a local repository, not GitHub.','Repeat it from GitHub at v0.1.0.'],
 ['Serve the built React app','Passed. groot-go\'s real login page loaded without script errors. Signing in was not part of this test.','Sign-in comes in step 2.'],
@@ -286,7 +286,7 @@ const PHASES=[
 const RISKS=[
 ['One bad line can stop the whole server','In Blood, an overflow or an out-of-range index ends the process, not just the request.','Request code uses the versions that return errors. The container restarts the server, and interrupted jobs run again, so every job must be safe to run twice.'],
 ['The sign-in and encryption code is unaudited','You accepted this for personal apps. A flaw could still let someone in or expose S3 and AI keys. Blood also says its ownership checker has known gaps.','Back up the database on a schedule. Give each app its own keys with narrow access. Review this before any app has other people\'s data.'],
-['Slow database queries hold up every request','Blood keeps the database on the main server thread.','Limit list sizes, index what we query, and log slow queries.'],
+['Many slow requests at once fill the workers','There are 16 workers. A request that waits on the database or an AI provider keeps one busy.','Raise the worker count in the settings, and move long work to a job.'],
 ['Recent writes can be lost in a power cut','That is the default for SQLite in Blood.','Production uses full flushing, which is slower.'],
 ['It cannot be a single file like groot-go','I found no way to put the React files inside a Blood binary.','Ship a Docker image with the binary and the files side by side.'],
 ['Blood does not take outside code changes','Its README says it accepts bug reports but not pull requests.','We work around bugs in groot/ and report them.']];
