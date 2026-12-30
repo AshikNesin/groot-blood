@@ -1,0 +1,101 @@
+/// "packed" attestation (WebAuthn section 8.2): the authenticator signs the new credential with
+/// its own key, or with a key whose certificate comes along in `x5c`. The certificate isn't
+/// checked against any list of trusted makers.
+namespace groot.passkey
+
+/// 1.3.6.1.4.1.45724.1.1.4: the certificate extension that names the authenticator's model.
+priv const AAGUID_OID: [u8; 11] = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xe5, 0x1c, 0x01, 0x01, 0x04]
+/// 2.5.4.11: organizational unit.
+priv const OU_OID: [u8; 3] = [0x55, 0x04, 0x0b]
+
+priv fn check_packed(statement: cbor.Value, auth_raw: [u8], client_hash: [u8], aaguid: [u8], key: CoseKey) fails { Refused } {
+    let .Some(.Bytes { v: sig }) = statement.get_text("sig") else { fail refused("No attestation signature provided in packed attestation statement") }
+    let .Some(alg_value) = statement.get_text("alg") else { fail refused("Attestation statement did not contain alg") }
+    let .Some(alg) = alg_value.as_i64() else { fail refused("Attestation statement did not contain alg") }
+    let known: Vec<i64> = [ES256, EDDSA, ES384, ES512, PS256, PS384, PS512, RS256, RS384, RS512]
+    if !known.contains(alg) { fail refused("Attestation statement contained invalid alg $alg") }
+    let signed = joined(auth_raw, client_hash)
+    let signer = match statement.get_text("x5c") {
+        .Some(.Array { items }) => {
+            if items.is_empty() { fail refused("Packed attestation x5c was empty") }
+            let .Bytes { v: der } = items[0] else { fail refused("Packed attestation x5c is not a list of certificates") }
+            leaf_key(der, aaguid)?
+        },
+        _ => {
+            if alg != key.alg { fail refused("Attestation statement alg \"$alg\" did not match credential public key alg \"${key.alg}\"") }
+            key.key.clone()
+        },
+    }
+    if !verified(alg, signer, signed, sig) { fail refused("Packed attestation signature could not be verified") }
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+/// Checks the attestation certificate's fixed fields and returns its key.
+priv fn leaf_key(der: [u8], aaguid: [u8]) -> Key fails { Refused } {
+    let cert = tls.Cert.parse(der) catch {
+        tls.CertRejected { fault: .NotVersion3, .. } => fail refused("Packed attestation certificate was not version 3"),
+        tls.CertRejected { fault, .. } => fail refused("Packed attestation certificate: ${std.text.show(fault)}"),
+    }
+    let ou_ok = has_attestation_unit(der, cert) catch { _ => false }
+    if !ou_ok { fail refused("Batch certificate OU was not \"Authenticator Attestation\"") }
+    if cert.ca { fail refused("Batch certificate basic constraints CA was not false") }
+    let model_ok = aaguid_matches(der, cert, aaguid) catch { _ => false }
+    if !model_ok { fail refused("Certificate AAGUID did not match the authenticator's AAGUID") }
+    match cert.key {
+        .P256 { point } => .P256 { point: part(der, point).to_vec() },
+        .P384 { point } => .P384 { point: part(der, point).to_vec() },
+        .Ed25519 { key } => .Ed25519 { key: part(der, key).to_vec() },
+        .Rsa { n, e, .. } => .Rsa { n: part(der, n).to_vec(), e: part(der, e).to_vec() },
+    }
+}
+
+/// The bytes of `der` a parsed certificate points at.
+priv fn part(der: [u8], span: std.bytes.Span) -> [u8] from { der } {
+    let start = span.off.to_u64()
+    der[start..start + span.len.to_u64()]
+}
+
+/// Whether the subject names the unit "Authenticator Attestation".
+priv fn has_attestation_unit(der: [u8], cert: tls.Cert) -> bool fails { tls.BadDer } {
+    let outer = tls.DerReader.new(der).over(cert.subject)?
+    let names = outer.enter(outer.expect(der, 0x30)?)?
+    while !names.done() {
+        let set = names.enter(names.expect(der, 0x31)?)?
+        while !set.done() {
+            let pair = set.enter(set.expect(der, 0x30)?)?
+            let oid = tls.der_oid(der, pair.next(der)?)?
+            let value = pair.next(der)?
+            if std.bytes.eq(part(der, oid), OU_OID) && std.bytes.eq(part(der, value.body), std.bytes.of_str("Authenticator Attestation")) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the certificate's AAGUID extension equals `aaguid`. A certificate without one passes.
+priv fn aaguid_matches(der: [u8], cert: tls.Cert, aaguid: [u8]) -> bool fails { tls.BadDer } {
+    let outer = tls.DerReader.new(der).over(cert.tbs)?
+    let fields = outer.enter(outer.expect(der, 0x30)?)?
+    while !fields.done() {
+        let field = fields.next(der)?
+        if field.tag != tls.der_context(3, true) { continue }
+        let wrap = fields.enter(field)?
+        let list = wrap.enter(wrap.expect(der, 0x30)?)?
+        while !list.done() {
+            let ext = list.enter(list.expect(der, 0x30)?)?
+            let oid = tls.der_oid(der, ext.next(der)?)?
+            let value = ext.next(der)?
+            if value.tag == 0x01 { value = ext.next(der)? }
+            if !std.bytes.eq(part(der, oid), AAGUID_OID) { continue }
+            let inner = ext.over(value.body)?
+            let got = inner.expect(der, 0x04)?
+            inner.finish()?
+            return std.bytes.eq(part(der, got.body), aaguid)
+        }
+    }
+    true
+}
