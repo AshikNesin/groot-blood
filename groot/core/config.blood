@@ -227,11 +227,15 @@ pub struct Config {
     pub max_upload_bytes: u64 = 104_857_600,
     /// Requests handled at the same time.
     pub workers: u64 = 16,
+    /// Paths whose `{name}` may hold a slash, sent as `%2F`. Elsewhere that is a 400. The
+    /// feature's own route needs `encoding: .Encoded` too.
+    pub slashed_paths: Vec<str> = Vec.new(),
 }
 
 /// The defaults for `env`.
 pub fn Config.default(env: Env) -> Config {
     let c = Config {}
+    c.slashed_paths = ["/api/v1/jobs/schedule/{name}", "/api/v1/settings/{key}"]
     c.log_level = if !env.log_level.is_empty() { env.log_level.clone() } else if env.is_test() { "silent" } else if env.is_production() { "info" } else { "debug" }
     if env.is_test() { c.jobs.enabled = false; c.password_iterations = 1_000 }
     c

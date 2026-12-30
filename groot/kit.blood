@@ -14,6 +14,9 @@ pub service Kit {
 
     @http.mount(path: "/api/v1/jobs")
     fn jobs(mut r: http.At<groot.jobs.Api.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/settings")
+    fn settings(mut r: http.At<groot.settings.Api.Http.Routes>) -> http.Response
 }
 
 pub layer Kit.Live: Kit needs {
@@ -49,5 +52,10 @@ pub layer Kit.Live: Kit needs {
             groot.auth.require_admin() catch { http.Answered { answer } => return answer }
             provide { groot.jobs.Api.Live } { groot.jobs.Api.Http.handle(mut r) }
         }
+    }
+
+    fn settings(mut r: http.At<groot.settings.Api.Http.Routes>) -> http.Response {
+        let _ = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        provide { groot.settings.Api.Live } { groot.settings.Api.Http.handle(mut r) }
     }
 }

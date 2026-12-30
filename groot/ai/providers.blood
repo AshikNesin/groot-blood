@@ -1,0 +1,259 @@
+/// Where each provider is, which variable holds its key, and how a request reaches it.
+namespace groot.ai
+
+@derive(Copy, Eq)
+priv enum Wire { Claude, Chat }
+
+priv struct Provider { name: str, wire: Wire, url: str, key: str }
+
+/// Everything but Anthropic speaks OpenAI's chat completions.
+priv const PROVIDERS: [Provider; 8] = [
+    Provider { name: "anthropic", wire: .Claude, url: "https://api.anthropic.com", key: "ANTHROPIC_API_KEY" },
+    Provider { name: "openai", wire: .Chat, url: "https://api.openai.com/v1", key: "OPENAI_API_KEY" },
+    Provider { name: "openrouter", wire: .Chat, url: "https://openrouter.ai/api/v1", key: "OPENROUTER_API_KEY" },
+    Provider { name: "groq", wire: .Chat, url: "https://api.groq.com/openai/v1", key: "GROQ_API_KEY" },
+    Provider { name: "xai", wire: .Chat, url: "https://api.x.ai/v1", key: "XAI_API_KEY" },
+    Provider { name: "mistral", wire: .Chat, url: "https://api.mistral.ai/v1", key: "MISTRAL_API_KEY" },
+    Provider { name: "deepseek", wire: .Chat, url: "https://api.deepseek.com/v1", key: "DEEPSEEK_API_KEY" },
+    Provider { name: "cloudflare-ai-gateway", wire: .Chat, url: "", key: "CLOUDFLARE_API_KEY" },
+]
+
+priv fn find_provider(name: str) -> Option<Provider> {
+    for p in PROVIDERS { if p.name == name { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn is_known(name: str) -> bool { find_provider(name) is .Some(_) }
+
+/// Where one request goes, and the headers that sign it in.
+priv struct Target { name: str, wire: Wire, url: str, headers: Vec<(str, str)> }
+
+priv fn target(name: str, endpoint: Endpoint, env: groot.config.Env) -> Target fails { Error } {
+    let known = find_provider(name)
+    let custom = !endpoint.base_url.is_empty()
+    let wire = if known is .Some(p) { p.wire } else { Wire.Chat }
+    let url = endpoint.base_url.clone()
+    let key = endpoint.api_key.clone()
+    let headers: Vec<(str, str)> = []
+    if known is .Some(p) {
+        // A key goes to its own provider only, never to an address somebody typed in.
+        if key.is_empty() && (!custom || p.wire is .Claude) { key = env.var(p.key) }
+        if !custom { url = p.url.clone() }
+        if !custom && name == "cloudflare-ai-gateway" {
+            let account = env.var("CLOUDFLARE_ACCOUNT_ID")
+            let gateway = env.var("CLOUDFLARE_GATEWAY_ID")
+            if account.is_empty() || gateway.is_empty() { fail Error.Usage { message: "cloudflare-ai-gateway needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_GATEWAY_ID" } }
+            url = "https://gateway.ai.cloudflare.com/v1/$account/$gateway/compat"
+            if !key.is_empty() { headers.push(("cf-aig-authorization", "Bearer $key")) }
+            key = ""
+        } else if !custom && key.is_empty() {
+            fail Error.Usage { message: "${p.key} is not set" }
+        }
+    } else if !custom {
+        fail Error.Usage { message: "unknown provider \"$name\"; set endpoint.base_url to use a custom OpenAI-compatible endpoint" }
+    }
+    if wire is .Claude { headers.push(("anthropic-version", "2023-06-01")) }
+    if !key.is_empty() { headers.push(if wire is .Claude { ("x-api-key", move key) } else { ("Authorization", "Bearer $key") }) }
+    headers.append_cloned(endpoint.headers)
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    Target { name: name.clone(), wire, url, headers }
+}
+
+/// The answers come from the providers. API keys come from the environment ([[groot.Conf]]).
+pub layer Ai.Live: Ai needs { http.Client, groot.Conf, std.sys.Clock } {
+    fn default_model() -> str {
+        let set = groot.Conf.env().default_model
+        if set.is_empty() { DEFAULT_MODEL } else { set }
+    }
+
+    fn generate(call: Call) -> Reply fails { Error } {
+        let to = target(call.provider, call.endpoint, groot.Conf.env())?
+        let answer = send(request(to, call, false)?, to.name, call.attempts)?
+        if to.wire is .Claude { read_claude(to.name, answer)? } else { read_chat(to.name, answer)? }
+    }
+
+    fn stream(call: Call, on_text: |str| -> bool) -> Reply fails { Error } {
+        let to = target(call.provider, call.endpoint, groot.Conf.env())?
+        let body = open(request(to, call, true)?, to.name, call.attempts)?
+        let answer = try read_events(mut body, to, |piece: str| -> bool { on_text(piece) })
+        body.close_quiet()
+        answer?
+    }
+
+    fn embed(call: EmbedCall) -> Vec<Vec<f64>> fails { Error } {
+        let env = groot.Conf.env()
+        // Anthropic has no embeddings, and its key must not go to OpenAI: use OpenAI's own.
+        let known = find_provider(call.provider)
+        let elsewhere = if known is .Some(p) { p.wire is .Claude } else { false }
+        let to = if elsewhere { target("openai", Endpoint {}, env)? } else { target(call.provider, call.endpoint, env)? }
+        let req = post(to, "/embeddings", std.json.encode(EmbedBody { model: call.model.clone(), input: call.texts.clone() }), call.timeout_ms)?
+        read_embeddings(to.name, send(req, to.name, call.attempts)?, call.texts.len())?
+    }
+}
+
+priv fn request(to: Target, call: Call, streaming: bool) -> http.ClientRequest fails { Error } {
+    if to.wire is .Claude { return post(to, "/v1/messages", claude_body(call, streaming)?, call.timeout_ms)? }
+    post(to, "/chat/completions", chat_body(call, streaming)?, call.timeout_ms)?
+}
+
+/// The largest answer to read.
+priv const MAX_ANSWER: u64 = 33_554_432
+
+priv fn post(to: Target, path: str, body: str, timeout_ms: u64) -> http.ClientRequest fails { Error } {
+    let req = http.ClientRequest.post("${to.url}$path").with_json_body(body)
+        .with_max_response_bytes(MAX_ANSWER)
+        .with_timeout(http.ClientTimeout { headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+    for h in to.headers {
+        // The error says which header, never its value.
+        req = req.with_header(h.0, h.1) catch { _ => fail Error.Usage { message: "the ${h.0} header for ${to.name} holds a character a header can't" } }
+    }
+    req
+}
+
+/// Sends `req` until it is answered, and returns the body of a 2xx answer.
+priv fn send(req: http.ClientRequest, name: str, attempts: u64) -> str needs { http.Client, std.sys.Clock } fails { Error } {
+    loop (n: u64 = 1) {
+        match (try http.Client.execute(req)) {
+            .Ok(r) => {
+                if r.is_ok() { break (std.bytes.to_str(r.bytes()) catch { _ => fail unreadable(name, "not UTF-8") }) }
+                if n >= attempts || !is_busy(r.status) || !pause(n, r.retry_after_secs()) { fail refused(name, r.status, r.bytes()) }
+            },
+            .Err(e) => { if n >= attempts || !never_arrived(e) || !pause(n, .None) { fail unreachable(name, e) } },
+        }
+        continue(n + 1)
+    }
+}
+
+/// [[send]] for an answer that is read as it arrives. Nothing is sent again once it has begun.
+priv fn open(req: http.ClientRequest, name: str, attempts: u64) -> http.BodyHandle needs { http.Client, std.sys.Clock } fails { Error } {
+    loop (n: u64 = 1) {
+        match (try http.Client.open(req)) {
+            .Ok(opened) => {
+                let after = opened.retry_after_secs()
+                let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+                if status >= 200 && status < 300 { break move body }
+                let text = read_start(mut body)
+                body.close_quiet()
+                if n >= attempts || !is_busy(status) || !pause(n, after) { fail refused(name, status, text.view_of()) }
+            },
+            .Err(e) => { if n >= attempts || !never_arrived(e) || !pause(n, .None) { fail unreachable(name, e) } },
+        }
+        continue(n + 1)
+    }
+}
+
+/// The first 64 KiB of an error's body.
+priv fn read_start(mut body: http.BodyHandle) -> Vec<u8> needs { http.Client } {
+    let out: Vec<u8> = []
+    while out.len() < 65_536 {
+        let part = http.Client.read_body(mut body, 65_536 - out.len()) catch { _ => break }
+        out.append_copy(part.data)
+        if part.done { break }
+    }
+    out
+}
+
+/// A status that may pass if the request is sent again. 529 is Anthropic's "overloaded".
+priv fn is_busy(status: u16) -> bool { status == 408 || status == 429 || status == 500 || (status >= 502 && status <= 504) || status == 529 }
+
+/// Whether the request failed on its way. One that timed out later may have been worked on, and
+/// paid for, so it is not sent again.
+priv fn never_arrived(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } | .Transport { .. } => true,
+            .Timeout { phase } => phase is .Connect,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Waits before attempt `n + 1`: as long as the provider asks, else 0.5 s, 1 s, 2 s, up to 8 s, and
+/// up to half as much again. `false` when the provider wants more than a caller can wait.
+priv fn pause(n: u64, retry_after: Option<u64>) -> bool needs { std.sys.Clock } {
+    let ms: u64 = 500
+    for _ in 1..std.num.min(n, 5) { ms *= 2 }
+    if retry_after is .Some(secs) {
+        if secs > 30 { return false }
+        ms = std.num.max(ms, secs * 1_000)
+    }
+    let dice = std.rand.seeded(std.sys.Clock.now())
+    ms += dice.next() % (ms / 2)
+    std.sys.Clock.sleep(std.time.Duration { ns: ms.to_i64() * 1_000_000 })
+    true
+}
+
+priv fn unreachable(name: str, e: http.ClientError) -> Error { Error.Network { provider: name.clone(), message: e.describe() } }
+priv fn unreadable(name: str, why: str) -> Error { Error.Failed { message: "$name: can't read the answer: $why" } }
+
+@derive(std.Json)
+priv struct ProblemBody { error: Problem }
+@derive(std.Json)
+priv struct Problem { @std.Json(rename: "type") kind: Option<str> = .None, message: str = "" }
+
+/// The provider's own words for an error status, or the start of its body.
+priv fn refused(name: str, status: u16, body: [u8]) -> Error {
+    let text = std.text.trim(std.text.from_utf8_lossy(body))
+    let message = text[0..text.floor_char_boundary(std.num.min(text.len(), 2_000))].clone()
+    if (try std.json.decode<ProblemBody>(text)) is .Ok(b) {
+        if !b.error.message.is_empty() { message = words(b.error) }
+    }
+    Error.Api { provider: name.clone(), status, message }
+}
+
+priv fn words(p: Problem) -> str { if p.kind is .Some(k) { if k.is_empty() { p.message.clone() } else { "$k: ${p.message}" } } else { p.message.clone() } }
+
+/// The text of a field that may be missing or null.
+priv fn own(field: Option<str>) -> str { match field { .Some(s) => s.clone(), .None => "" } }
+
+/// What a stream has brought so far.
+priv struct Progress {
+    reply: Reply = Reply {},
+    /// The model said why it stopped.
+    stopped: bool = false,
+    /// Nothing more will come.
+    ended: bool = false,
+    /// What the model said instead of answering.
+    declined: str = "",
+}
+
+/// Reads server-sent events until the answer is complete.
+priv fn read_events(mut body: http.BodyHandle, to: Target, on_text: |str| -> bool) -> Reply needs { http.Client } fails { Error } {
+    let parser = http.SseParser.new()
+    let p = Progress {}
+    loop {
+        let part = http.Client.read_body(mut body, 65_536) catch { e => fail unreachable(to.name, e) }
+        let at: u64 = 0
+        while (parser.step(part.data.view_of(), mut at) catch { _ => fail unreadable(to.name, "an event is too long") }) is .Some(event) {
+            let piece = if to.wire is .Claude { claude_event(to.name, mut p, event.data)? } else { chat_event(to.name, mut p, event.data)? }
+            if !piece.is_empty() {
+                p.reply.text.push(piece)
+                if p.reply.text.len() > MAX_ANSWER { fail unreadable(to.name, "it is too long") }
+                if !on_text(piece) { p.reply.stop = .Aborted; return p.reply }
+            }
+            if p.ended { return p.reply }
+        }
+        if part.done {
+            if !p.stopped { fail Error.Network { provider: to.name.clone(), message: "the answer broke off" } }
+            return p.reply
+        }
+        continue
+    }
+}
+
+@derive(std.Json)
+priv struct EmbedBody { model: str, input: Vec<str> }
+@derive(std.Json)
+priv struct Vectors { data: Vec<Vector> }
+@derive(std.Json)
+priv struct Vector { index: u64 = 0, embedding: Vec<f64> }
+
+priv fn read_embeddings(name: str, body: str, count: u64) -> Vec<Vec<f64>> fails { Error } {
+    let got = std.json.decode<Vectors>(body) catch { e => fail unreadable(name, e.format()) }
+    let out: Vec<Vec<f64>> = []
+    for _ in 0..count { out.push([]) }
+    for v in got.data { if v.index < count { out[v.index] = v.embedding.clone() } }
+    for v in out { if v.is_empty() { fail unreadable(name, "an embedding is missing") } }
+    out
+}

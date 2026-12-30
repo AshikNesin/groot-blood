@@ -22,8 +22,6 @@ pub layer groot.Background.None: groot.Background {
 /// Paths whose bodies may be as large as `max_upload_bytes`. Others take 1 MiB.
 priv const LARGE_BODIES: str = "/api/v1/storage/*path"
 priv const MAX_BODY: u64 = 1_048_576
-/// A path whose last part may hold a slash, sent as %2F. The catch-all refuses those.
-priv const SLASH_IN_NAME: str = "/api/v1/jobs/schedule/{name}"
 
 priv struct Job { req: http.Request, reply: std.sync.Sink<http.Outcome> }
 
@@ -49,7 +47,7 @@ priv layer Bridge(jobs: std.sync.Sink<Job>): http.WorkerHandler {
 priv const HEALTH: u32 = 1
 
 /// What the reactor does itself.
-priv layer Front(max_upload: u64): http.Exchange {
+priv layer Front(max_upload: u64, slashed: view Vec<str>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
         let methods: Vec<http.Method> = [.Get, .Post, .Put, .Patch, .Delete, .Options]
@@ -57,8 +55,11 @@ priv layer Front(max_upload: u64): http.Exchange {
         for m in methods {
             b.add_with_plan(m, "/*path", id + 1, .Worker { max_bytes: .Some(MAX_BODY) })?
             b.add_with_plan(m, LARGE_BODIES, id + 2, .Worker { max_bytes: .Some(max_upload + 65_536) })?
-            b.add(m, SLASH_IN_NAME, id + 3, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker { max_bytes: .Some(MAX_BODY) } })?
-            id += 3
+            id += 2
+            for path in slashed {
+                id += 1
+                b.add(m, path, id, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker { max_bytes: .Some(MAX_BODY) } })?
+            }
         }
     }
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -114,7 +115,7 @@ pub fn run() needs {
             let background = fork { groot.Background.run(stop) }
             let pump = fork { pool.run() }
             std.Log.info("listening", [.Str("url", env.origin), .Uint("port", env.port.to_u64())])
-            provide { http.WorkerLane.FromPool(pool), Front(config.max_upload_bytes), StopOnSignal(signals) } {
+            provide { http.WorkerLane.FromPool(pool), Front(config.max_upload_bytes, config.slashed_paths), StopOnSignal(signals) } {
                 let options = http.ServeOptions { tick_ms: .Some(250), config: http.Config { max_body: config.max_upload_bytes + 65_536 } }
                 http.serve_exchange_on(listener, options) catch {
                     std.sys.IoError { kind, .. } => std.Log.error("server stopped", [.Str("error", std.text.show(kind))]),
@@ -230,10 +231,11 @@ priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
 
 test "the reactor's own routes compile" {
     let b = http.RouterBuilder.new()
-    provide { Front(1_000) } { http.Exchange.routes(mut b)? }
+    let slashed: Vec<str> = ["/api/v1/jobs/schedule/{name}", "/api/v1/settings/{key}"]
+    provide { Front(1_000, slashed) } { http.Exchange.routes(mut b)? }
     let router = b.compile()?
-    assert router.len() == 19
-    // A schedule's name may hold a slash. Elsewhere that is refused.
+    assert router.len() == 25
+    // The names in `slashed_paths` may hold a slash. Elsewhere that is refused.
     let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
     assert router.match_bytes(.Delete, b"/api/v1/jobs/schedule/a%2Fb", mut spans) is .Found { .. }
     assert router.match_bytes(.Delete, b"/api/v1/jobs/a%2Fb", mut spans) is .NotFound
