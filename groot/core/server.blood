@@ -90,7 +90,7 @@ priv layer StopOnSignal(signals: view std.sys.SignalWatcher): http.Ticker needs 
 /// Serves the app until SIGINT or SIGTERM, then finishes the requests it has.
 pub fn run() needs {
     http.App, groot.Conf, groot.Background, groot.Streams, sql.Db, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client,
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let env = groot.Conf.env()
     let config = groot.Conf.config()
@@ -117,9 +117,11 @@ pub fn run() needs {
         defer pool.release()
         scope {
             let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0..config.workers { workers.push_linear(fork { work(jobs) }) }
             let background = fork { groot.Background.run(stop) }
             let pump = fork { pool.run() }
+            let hello = fork { groot.notify.server_started() }
+            // Last: Blood 0.0.27 can refuse to build a `fork` that follows a loop of them.
+            for _ in 0..config.workers { workers.push_linear(fork { work(jobs) }) }
             std.Log.info("listening", [.Str("url", env.origin), .Uint("port", env.port.to_u64())])
             provide { http.WorkerLane.FromPool(pool), Front(config.max_upload_bytes, config.slashed_paths, config.mcp.path.clone()), StopOnSignal(signals) } {
                 let options = http.ServeOptions { tick_ms: .Some(250), config: http.Config { max_body: config.max_upload_bytes + 65_536 } }
@@ -135,6 +137,7 @@ pub fn run() needs {
             jobs.close()
             pump.join_ok()
             background.join_ok()
+            hello.cancel()
             for w in move workers { w.join_ok() }
         }
     }
@@ -167,7 +170,8 @@ priv fn outcome(move r: http.Response) -> http.Outcome {
     .Pull { head, flight: http.FlightId.new(id) }
 }
 
-/// Answers one request: a request id and a log line around [[route]].
+/// Answers one request: a request id and a log line around [[route]]. The fields of the span go on
+/// every line logged while the request is handled (see `groot.logging`).
 pub fn answer(router: http.Router, mut req: http.Request) -> http.Response needs {
     http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
 } {
@@ -175,16 +179,18 @@ pub fn answer(router: http.Router, mut req: http.Request) -> http.Response needs
     let id = request_id(req.header("X-Request-Id"))
     let method = http.method_name(req.method())
     let path = groot.api.path_of(req)
+    let ip = groot.net.client_address(req)
+    let agent = req.header("User-Agent") ?? ""
+    // `.Error`, so the span is open whatever LOG_LEVEL is.
+    let span = std.Log.span_at(.Error, "http", .None, "request", [
+        .Str("reqId", id), .Str("method", method), .Str("url", path), .Str("userAgent", agent), .Str("ip", ip),
+    ])
+    defer span.end()
     let r = route(router, mut req).with_header("X-Request-Id", id)
     let ms = (std.sys.Clock.now() - start) / 1_000_000
     let level: std.log.Level = if r.status >= 500 { .Error } else if r.status >= 400 { .Warn } else { .Info }
-    if std.Log.enabled(level, "http") {
-        let ip = groot.net.client_address(req)
-        std.Log.log(level, "http", "$method $path → ${r.status} in ${ms}ms", [
-            .Str("reqId", id), .Str("method", method), .Str("url", path), .Uint("statusCode", r.status.to_u64()),
-            .Uint("durationMs", ms), .Str("ip", ip),
-        ])
-    }
+    let duration = "${ms}ms"
+    std.Log.log(level, "http", "$method $path → ${r.status} in $duration", [.Uint("statusCode", r.status.to_u64()), .Str("duration", duration)])
     r
 }
 

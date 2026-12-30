@@ -1,0 +1,299 @@
+#!/usr/bin/env node
+// Makes a new project from this repository, and moves one to a newer version of groot.
+// docs/new-app.md explains both.
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const USAGE = `usage: ./new-app NAME [DIR]      make a project in DIR (default: beside this one)
+       ./new-app --upgrade DIR   move the project in DIR to this version of groot
+
+  --tag TAG   the version of groot to use (default: the newest v* tag here)
+  --url URL   the Git repository to fetch groot from
+  --local     fetch groot from this clone instead, to try a version before pushing it`;
+
+const HERE = __dirname;
+const GITHUB = "https://github.com/ashiknesin/groot-blood.git";
+// What a project starts with. `groot` isn't here: the project fetches it.
+const FILES = [".dockerignore", ".gitignore", ".github", "AGENTS.md", "CLAUDE.md", "Dockerfile", "Makefile", "app", "web", "workspace.blood"];
+
+function main(args) {
+  const options = { words: [] };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--tag" || arg === "--url") {
+      options[arg.slice(2)] = args[++i] ?? stop(USAGE);
+    } else if (arg === "--local" || arg === "--upgrade") options[arg.slice(2)] = true;
+    else if (arg.startsWith("-")) stop(USAGE);
+    else options.words.push(arg);
+  }
+  const url = options.url ?? (options.local ? `file://${HERE}` : GITHUB);
+  const tag = options.tag ?? newestTag();
+  // Both end up in a Makefile and in Blood source.
+  if (!/^[\w.+-]+$/.test(tag)) stop(`"${tag}" is not a tag new-app can use.`);
+  if (!/^[\w.+:@~/-]+$/.test(url)) stop(`"${url}" is not an address new-app can use.`);
+
+  const [first, second] = options.words;
+  if (!first || options.words.length > (options.upgrade ? 1 : 2)) stop(USAGE);
+  const kit = checkout(tag);
+  try {
+    if (options.upgrade) upgrade(path.resolve(first), kit, { url, tag });
+    else create(first, path.resolve(second ?? path.join(HERE, "..", first)), kit, { url, tag });
+  } finally {
+    fs.rmSync(kit, { recursive: true, force: true });
+  }
+}
+
+function create(name, dir, kit, from) {
+  if (!/^[a-z][a-z0-9-]*$/.test(name)) stop("A name has lowercase letters, digits and dashes, and starts with a letter.");
+  if (fs.existsSync(dir) && fs.readdirSync(dir).length > 0) stop(`${dir} is not empty.`);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const file of FILES) fs.cpSync(path.join(kit, file), path.join(dir, file), { recursive: true });
+
+  edit(dir, "app/src/config.blood", [/NAME: str = "[^"]*"/, `NAME: str = "${name}"`]);
+  edit(dir, "web/src/lib/app.ts", [/APP_NAME = "[^"]*"/, `APP_NAME = "${name}"`]);
+  edit(dir, "web/index.html", [/<title>.*<\/title>/, `<title>${name}</title>`]);
+  // The UI's copy of groot comes with an upgrade here, not from a checkout of groot.
+  edit(dir, "web/package.json", [/"name": "[^"]*"/, `"name": "${name}-web"`], [/,\s*"sync:groot": "[^"]*"/, ""]);
+  fs.rmSync(path.join(dir, "web/scripts"), { recursive: true });
+  fs.rmSync(path.join(dir, ".github/workflows/new-app.yml"));
+  edit(dir, "Dockerfile", [/^COPY groot.*\n/gm, ""]);
+  edit(dir, "Makefile", [/^# .*?\. /, `# ${name}. `], [/^NAME := .*$/m, `NAME := ${name}`]);
+  fs.appendFileSync(path.join(dir, "Makefile"), upgradeTarget(from.url));
+  edit(dir, "AGENTS.md", [/^[\s\S]*?(?=^## How a request flows$)/m, agentsHead(name, from)]);
+
+  edit(dir, "app/package.blood", [/^\/\/ .*\n/, `// ${name}. \`make upgrade TAG=..\` changes groot's tag.\n`]);
+  manifests(dir, kit, from);
+  blood(dir, "lock");
+  if (!inRepository(dir)) execFileSync("git", ["init", "--quiet", "--initial-branch=main", dir]);
+  console.log(`Made ${name} in ${dir}, on groot ${from.tag}.\n\n  cd ${dir}\n  make dev\n\nThen commit it. AGENTS.md says where things go.`);
+}
+
+function upgrade(dir, kit, from) {
+  if (!fs.existsSync(path.join(dir, "app/package.blood"))) stop(`${dir} is not a project new-app made.`);
+  if (inRepository(dir)) {
+    const changed = git(dir, "status", "--porcelain", "--", "web/vendor/groot").split("\n").filter((line) => line && !line.startsWith("??"));
+    if (changed.length > 0) stop("web/vendor/groot has changes that aren't committed, and an upgrade replaces it. Commit or undo them first.");
+  }
+  const before = toolchain(dir);
+  manifests(dir, kit, from);
+  if (toolchain(dir) !== before) {
+    // The compiler and its checksums, in the image too.
+    const args = read(kit, "Dockerfile").match(/^ARG BLOOD_\w+=.*$/gm) ?? [];
+    edit(dir, "Dockerfile", ...args.map((line) => [new RegExp(`^${line.split("=")[0]}=.*$`, "m"), line]));
+    console.log(`Blood ${before} -> ${toolchain(dir)}: read its UPGRADE.md, and try \`blood rewrite --to ${toolchain(dir)}\` on your code.`);
+  }
+
+  const vendor = path.join(dir, "web/vendor/groot");
+  fs.rmSync(vendor, { recursive: true, force: true });
+  fs.cpSync(path.join(kit, "web/vendor/groot"), vendor, { recursive: true });
+  if (npmPackages(dir, kit)) {
+    execFileSync("pnpm", ["--dir", path.join(dir, "web"), "install", "--lockfile-only"], {
+      stdio: "inherit",
+      env: { ...process.env, npm_config_manage_package_manager_versions: "false", pnpm_config_pm_on_fail: "ignore" },
+    });
+  }
+  blood(dir, toolchain(dir) === before ? "lock" : "update");
+  console.log(`Now on groot ${from.tag}. Look at \`git diff\`, then run \`make test\`.`);
+}
+
+/** Gives the project the npm packages groot's pages need, and says which changed. */
+function npmPackages(dir, kit) {
+  const file = path.join(dir, "web/package.json");
+  const mine = JSON.parse(fs.readFileSync(file, "utf8"));
+  const theirs = JSON.parse(read(kit, "web/package.json"));
+  let changed = false;
+  for (const group of ["dependencies", "devDependencies"]) {
+    for (const [name, version] of Object.entries(theirs[group] ?? {})) {
+      const had = mine[group]?.[name];
+      if (had === version) continue;
+      mine[group] = { ...mine[group], [name]: version };
+      console.log(`web/package.json: ${name} ${had ?? "(new)"} -> ${version}`);
+      changed = true;
+    }
+  }
+  if (changed) fs.writeFileSync(file, `${JSON.stringify(mine, null, 2)}\n`);
+  return changed;
+}
+
+// ---- Blood's manifests ----
+
+/** Points app/package.blood at groot's tag, and writes the compiler version and grants it needs. */
+function manifests(dir, kit, { url, tag }) {
+  const source = `source: .Git { url: "${url}", tag: "${tag}", path: "groot" }`;
+  edit(dir, "app/package.blood", [/(Dep \{ name: "groot",)( source: \.Git \{[^}]*\},)?/, `$1 ${source},`]);
+
+  const start = "        // For groot's own packages. `make upgrade` rewrites these, up to the next comment.\n";
+  const end = "        // Yours go here.\n";
+  const lines = grants(dir, kit).map((g) => `        Grant { via: [${g.via.map((n) => `"${n}"`).join(", ")}], source: ${g.source}, ${g.rest} }\n`);
+  const block = start + lines.join("") + end;
+  const text = read(dir, "workspace.blood");
+  const from = text.indexOf(start);
+  const to = text.indexOf(end);
+  if (from >= 0 && to > from) {
+    fs.writeFileSync(path.join(dir, "workspace.blood"), text.slice(0, from) + block + text.slice(to + end.length));
+  } else {
+    edit(dir, "workspace.blood", [/^( *members: )\[.*\]/m, `$1["app"]`], [/^ *grants: \[\n[\s\S]*?^ {4}\]/m, `    grants: [\n${block}    ]`]);
+  }
+  edit(dir, "workspace.blood", [/toolchain: "[^"]*"/, `toolchain: "${toolchain(kit)}"`]);
+}
+
+/**
+ * What the project must allow the packages behind groot to do. This repository's own grants, plus
+ * one for each package groot uses: those are groot's direct dependencies here, but not the app's.
+ * A package the app lists itself needs none, and can't have one.
+ */
+function grants(dir, kit) {
+  const direct = new Set(entries(read(dir, "app/package.blood"), "Dep").map((dep) => dep.name));
+  const groots = entries(read(kit, "groot/package.blood"), "Dep");
+  const all = groots.map((dep) => ({ ...dep, via: ["groot", dep.name] }));
+  for (const grant of entries(read(kit, "workspace.blood"), "Grant")) {
+    all.push({ ...grant, via: direct.has(grant.via[0]) ? grant.via : ["groot", ...grant.via] });
+  }
+  const seen = new Set();
+  return all.filter(({ via, rest }) => {
+    const target = via.at(-1);
+    if (direct.has(target) || seen.has(target) || !rest) return false;
+    seen.add(target);
+    return true;
+  });
+}
+
+/** The `Dep { .. }` or `Grant { .. }` values in a manifest: name or via, source, and what it allows. */
+function entries(text, kind) {
+  const code = text.replace(/^\s*\/\/.*$/gm, "");
+  return [...code.matchAll(new RegExp(`\\b${kind} \\{((?:[^{}]|\\{[^{}]*\\})*)\\}`, "g"))].map(([, body]) => {
+    const allowed = [body.match(/\bcaps: \[[^\]]+\]/), body.match(/\ballow_ffi: true/), body.match(/\ballow_callbacks: \[[^\]]+\]/)];
+    return {
+      name: body.match(/\bname: "([^"]+)"/)?.[1],
+      via: [...(body.match(/\bvia: \[([^\]]*)\]/)?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]),
+      source: body.match(/\bsource: (\.Git \{[^}]*\}|\.\w+)/)?.[1],
+      rest: allowed.filter(Boolean).map((m) => m[0]).join(", "),
+    };
+  });
+}
+
+function toolchain(dir) {
+  return read(dir, "workspace.blood").match(/toolchain: "([^"]*)"/)?.[1] ?? stop(`${dir}/workspace.blood names no toolchain.`);
+}
+
+function blood(dir, command) {
+  execFileSync(process.env.BLOOD ?? "blood", ["pkg", command], { cwd: path.join(dir, "app"), stdio: "inherit" });
+}
+
+// ---- What the project's own files say ----
+
+function upgradeTarget(url) {
+  return `
+KIT := ${url}
+.PHONY: upgrade
+upgrade: ## move to another version of groot: make upgrade TAG=v0.2.0
+	@test -n "$(TAG)" || { echo "Which version? make upgrade TAG=v0.2.0"; exit 1; }
+	@dir=$$(mktemp -d) && git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$(TAG)" "$(KIT)" "$$dir/groot" \\
+	&& node "$$dir/groot/new-app" --upgrade . --tag "$(TAG)" --url "$(KIT)"; \\
+	status=$$?; rm -rf "$$dir"; exit $$status
+`;
+}
+
+function agentsHead(name, { url, tag }) {
+  const web = url.replace(/\.git$/, "");
+  return `# ${name}
+
+An app in [Blood](https://blood-lang.org/), on the groot kit: [groot-blood](${web}).
+
+\`\`\`sh
+make dev     # app on :3000 and UI on :5173
+make check   # type-check, about a second: run it after every edit
+make test    # every test
+make build   # bin/app and web/dist
+make upgrade TAG=v0.2.0   # another version of groot
+\`\`\`
+
+Blood is new. Before you write any, read \`~/.blood/toolchains/*/share/skill/SKILL.md\`, and look things up instead of guessing: \`blood guide language\`, \`blood map --sig 'groot.*'\` (signatures), \`blood show --docs NAME\`, \`blood pkg search WORD\`.
+
+## Where things go
+
+| Folder | What |
+| ------ | ---- |
+| \`app/\` | the application: \`todos\` is an example to copy, then remove |
+| \`web/\` | the UI. \`web/vendor/groot\` is a copy that an upgrade replaces: don't change it |
+
+The kit, \`groot\`, isn't in this repository. \`app/package.blood\` names its version and \`blood\` fetches it, so where this file says \`groot/..\`, look in [its repository](${web}) or use \`blood show\`. To change the kit, change it there and tag a version. Its \`docs/\` folder has a page for each feature.
+
+## Upgrading groot
+
+\`make upgrade TAG=..\` does these, and then you read \`git diff\` and run \`make test\`:
+
+1. The new tag goes in \`app/package.blood\`, and the grants and the Blood version that groot needs in \`workspace.blood\`.
+2. \`web/vendor/groot\` becomes that version's copy, and \`web/package.json\` gets the npm packages it uses.
+3. \`blood pkg lock\` writes the new contents to \`package.lock\`.
+
+This project started on groot ${tag}. Your own files stay as they are: compare \`Makefile\`, \`Dockerfile\` and \`.github\` with groot-blood's now and then.
+
+`;
+}
+
+// ---- Small helpers ----
+
+/** The files of a tag, in a new temporary folder: what is committed there, not what is lying around. */
+function checkout(tag) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "new-app-"));
+  let tar;
+  try {
+    tar = execFileSync("git", ["-C", HERE, "archive", `refs/tags/${tag}`], { maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    fs.rmSync(dir, { recursive: true, force: true });
+    stop(`This clone has no tag ${tag}. Try \`git fetch --tags\`.`);
+  }
+  execFileSync("tar", ["-x", "-C", dir], { input: tar });
+  return dir;
+}
+
+function newestTag() {
+  try {
+    return git(HERE, "describe", "--tags", "--match", "v*", "--abbrev=0").trim();
+  } catch {
+    stop("This clone has no version tag, such as v0.1.0. Try `git fetch --tags`, or make one.");
+  }
+}
+
+function inRepository(dir) {
+  try {
+    return git(dir, "rev-parse", "--is-inside-work-tree").trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
+function git(dir, ...args) {
+  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+}
+
+function read(dir, file) {
+  return fs.readFileSync(path.join(dir, file), "utf8");
+}
+
+/** Changes a file, and stops if a change finds nothing to change: better than a half-made project. */
+function edit(dir, file, ...changes) {
+  let text = read(dir, file);
+  for (const [find, put] of changes) {
+    if (text.search(find) < 0) throw new Error(`${file} doesn't have ${find}: new-app needs an update.`);
+    text = text.replace(find, put);
+  }
+  fs.writeFileSync(path.join(dir, file), text);
+}
+
+/** Ends with a message for the person at the keyboard, after the clean-up on the way out. */
+class Stop extends Error {}
+function stop(message) {
+  throw new Stop(message);
+}
+
+try {
+  main(process.argv.slice(2));
+} catch (error) {
+  if (!(error instanceof Stop)) throw error;
+  console.error(error.message);
+  process.exitCode = 1;
+}
