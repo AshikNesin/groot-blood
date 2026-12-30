@@ -1,0 +1,270 @@
+/// Passkeys: sign in with a fingerprint, a face or a security key instead of a password.
+///
+/// A ceremony has two requests. `options` hands out a random challenge, kept in the `kv` table
+/// for five minutes. `verify` takes that challenge back, once, and checks what the browser's
+/// authenticator signed. A challenge made for signing in can't register a passkey, and one made
+/// for registering works only for the user who asked.
+namespace groot.passkey
+
+/// How long a challenge can be answered.
+pub const CHALLENGE_TTL_MS: i64 = 300_000
+
+/// How long the browser waits for the person.
+priv const PROMPT_TIMEOUT_MS: i64 = 60_000
+
+/// A passkey as the API returns it: no key and no credential id.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Passkey {
+    pub id: i64,
+    pub credential_name: Option<str>,
+    /// `security-key`, `synced` or `device`: the UI picks its icon from this.
+    pub kind: str,
+    pub label: str,
+    pub backed_up: bool,
+    /// False for a user's last passkey.
+    pub can_delete: bool,
+    pub last_used_at: Option<groot.time.Time>,
+    pub created_at: groot.time.Time,
+}
+
+@derive(sql.Row)
+priv struct Stored {
+    id: i64,
+    user_id: i64,
+    credential_id: str,
+    public_key: Vec<u8>,
+    counter: i64,
+    device_type: Option<str>,
+    backed_up: bool,
+    /// A JSON array.
+    transports: str,
+    credential_name: Option<str>,
+    last_used_at: Option<groot.time.Time>,
+    created_at: groot.time.Time,
+}
+
+priv fn Stored.transport_list(p: Stored) -> Vec<str> { std.json.decode<Vec<str>>(p.transports) catch { _ => [] } }
+
+priv fn Stored.summary(p: Stored, total: i64) -> Passkey {
+    let (kind, label) = describe(p.device_type ?? "", p.transport_list())
+    Passkey {
+        id: p.id, credential_name: p.credential_name.clone(), kind, label, backed_up: p.backed_up,
+        can_delete: total > 1, last_used_at: p.last_used_at, created_at: p.created_at,
+    }
+}
+
+/// The kind and label of a passkey. One that is only reached over USB, NFC or Bluetooth is a
+/// security key. Of the others, a `multiDevice` one syncs through a password manager.
+priv fn describe(device_type: str, transports: Vec<str>) -> (str, str) {
+    let roaming: Vec<str> = []
+    for t in transports {
+        match t { "usb" => roaming.push("USB"), "nfc" => roaming.push("NFC"), "ble" => roaming.push("Bluetooth"), _ => {} }
+    }
+    if !roaming.is_empty() && !transports.contains("internal") { return ("security-key", "Security key (${std.text.join(roaming, ", ")})") }
+    if device_type == "multiDevice" { ("synced", "Synced passkey") } else { ("device", "Device-bound passkey") }
+}
+
+/// The name of a new passkey when its owner gave none.
+priv fn device_name(attachment: str, transports: Vec<str>) -> str {
+    if attachment == "platform" { return "This device" }
+    if transports.contains("usb") { return "Security key (USB)" }
+    if transports.contains("nfc") { return "Security key (NFC)" }
+    if transports.contains("ble") { return "Security key (Bluetooth)" }
+    "Security key"
+}
+
+priv fn site() -> Site needs { groot.Conf } {
+    let env = groot.Conf.env()
+    Site { name: env.rp_name.clone(), id: env.rp_id.clone(), origin: env.origin.clone() }
+}
+
+/// What a challenge was made for. `user_id` is 0 for signing in.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+priv struct Purpose { purpose: str, user_id: i64 = 0 }
+
+priv fn new_challenge(purpose: Purpose) -> str needs { sql.Db, std.sys.Random, std.sys.Clock, std.Log } fails { http.Answered } {
+    let challenge = groot.auth.random_token(32)?
+    groot.kv.set("passkey:challenge:$challenge", purpose, CHALLENGE_TTL_MS) catch { e => fail groot.api.db(e) }
+    challenge
+}
+
+/// The challenge `response` answers. It is used up even when it was made for something else.
+priv fn take_challenge(response: str, want: Purpose) -> str needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    let challenge = challenge_of(response) catch { Refused { why } => fail groot.api.bad_request(why) }
+    let got = groot.kv.take<Purpose>("passkey:challenge:$challenge") catch {
+        sql.Error.Decode => .None,
+        e => fail groot.api.db(e),
+    }
+    let right = if got is .Some(purpose) { purpose == want } else { false }
+    if !right { fail groot.api.bad_request("Challenge not found or expired") }
+    challenge
+}
+
+@derive(std.Json)
+pub struct Party { pub name: str, pub id: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewUser { pub id: str, pub name: str, pub display_name: str }
+
+@derive(std.Json)
+pub struct Algorithm { pub alg: i64, @std.Json(rename: "type") pub kind: str = "public-key" }
+
+/// A credential the browser must not register again.
+@derive(std.Json)
+pub struct Known { pub id: str, @std.Json(rename: "type") pub kind: str = "public-key", pub transports: Vec<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Selection {
+    pub resident_key: str = "preferred",
+    pub user_verification: str = "preferred",
+    /// Steers the browser to the device's own authenticator.
+    pub authenticator_attachment: str = "platform",
+    pub require_resident_key: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Extensions { pub cred_props: bool = true }
+
+/// The options for `navigator.credentials.create()`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CreationOptions {
+    pub challenge: str,
+    pub rp: Party,
+    pub user: NewUser,
+    pub pub_key_cred_params: Vec<Algorithm>,
+    pub timeout: i64,
+    pub attestation: str,
+    pub exclude_credentials: Vec<Known>,
+    pub authenticator_selection: Selection,
+    pub extensions: Extensions,
+    pub hints: Vec<str>,
+}
+
+/// The options for `navigator.credentials.get()`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RequestOptions {
+    pub rp_id: str,
+    pub challenge: str,
+    pub allow_credentials: Vec<Known>,
+    pub timeout: i64,
+    pub user_verification: str,
+}
+
+priv fn passkeys_of(user_id: i64) -> Vec<Stored> needs { sql.Db, std.Log } fails { http.Answered } {
+    sql"SELECT id, user_id, credential_id, public_key, counter, device_type, backed_up, transports, credential_name, last_used_at, created_at
+        FROM passkeys WHERE user_id = $user_id ORDER BY created_at DESC, id DESC".query_as<Stored>() catch { e => fail groot.api.db(e) }
+}
+
+priv fn count(user_id: i64) -> i64 needs { sql.Db, std.Log } fails { http.Answered } {
+    sql"SELECT COUNT(*) FROM passkeys WHERE user_id = $user_id".scalar<i64>() catch { e => fail groot.api.db(e) }
+}
+
+/// Options for adding a passkey to `user`. They name the passkeys the user has, so an
+/// authenticator that already holds one says so.
+pub fn registration_options(user: groot.auth.User) -> CreationOptions needs {
+    sql.Db, groot.Conf, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let site = site()
+    let known = passkeys_of(user.id)?.map { p => Known { id: p.credential_id.clone(), transports: p.transport_list() } }
+    CreationOptions {
+        challenge: new_challenge(Purpose { purpose: "register", user_id: user.id })?,
+        rp: Party { name: site.name.clone(), id: site.id.clone() },
+        user: NewUser { id: groot.auth.random_token(32)?, name: user.email.clone(), display_name: user.email.clone() },
+        pub_key_cred_params: [Algorithm { alg: EDDSA }, Algorithm { alg: ES256 }, Algorithm { alg: RS256 }],
+        timeout: PROMPT_TIMEOUT_MS,
+        attestation: "none",
+        exclude_credentials: known,
+        authenticator_selection: Selection {},
+        extensions: Extensions {},
+        hints: [],
+    }
+}
+
+/// Verifies a new credential and saves it as a passkey of `user`.
+pub fn register(user: groot.auth.User, response: str, name: Option<str>) -> Passkey needs {
+    sql.Db, groot.Conf, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let challenge = take_challenge(response, Purpose { purpose: "register", user_id: user.id })?
+    let made = try { verify_registration(site(), parse_credential(response)?, challenge)? } catch {
+        Refused { why } => fail groot.api.bad_request("Passkey registration verification failed: $why")
+    }
+    let called = name.clone() ?? device_name(made.attachment, made.transports)
+    let now = groot.time.now_ms()
+    // The unique credential id decides: of two registrations of one credential, one gets the 409.
+    let row = sql"INSERT INTO passkeys (user_id, credential_id, public_key, counter, device_type, backed_up, transports, credential_name, created_at, updated_at)
+        VALUES (${user.id}, ${made.id}, ${made.public_key}, ${made.counter}, ${made.device_type}, ${made.backed_up}, ${std.json.encode(made.transports)}, $called, $now, $now)
+        ON CONFLICT (credential_id) DO NOTHING
+        RETURNING id, user_id, credential_id, public_key, counter, device_type, backed_up, transports, credential_name, last_used_at, created_at".returning_opt<Stored>() catch { e => fail groot.api.db(e) }
+    let .Some(p) = row else { fail groot.api.conflict("This passkey is already registered") }
+    std.Log.info("passkey registered", [.Int("userId", user.id), .Int("passkeyId", p.id)])
+    p.summary(count(user.id)?)
+}
+
+/// Options for signing in. They never list credentials, so they don't tell a stranger which
+/// emails have passkeys: the browser offers the ones it holds for the site.
+pub fn sign_in_options() -> RequestOptions needs { sql.Db, groot.Conf, std.sys.Random, std.sys.Clock, std.Log } fails { http.Answered } {
+    RequestOptions {
+        rp_id: site().id.clone(),
+        challenge: new_challenge(Purpose { purpose: "authenticate" })?,
+        allow_credentials: [],
+        timeout: PROMPT_TIMEOUT_MS,
+        user_verification: "preferred",
+    }
+}
+
+/// Verifies a sign-in response and returns its account. 400 for a challenge that isn't ours,
+/// 401 for everything else.
+pub fn authenticate(response: str) -> groot.auth.User needs { sql.Db, groot.Conf, std.sys.Clock, std.Log } fails { http.Answered } {
+    let challenge = take_challenge(response, Purpose { purpose: "authenticate" })?
+    let failed = "Passkey authentication verification failed"
+    let id = std.json.Cursor.new(response).field("id")?.as_str() catch { _ => "" }
+    let row = sql"SELECT id, user_id, credential_id, public_key, counter, device_type, backed_up, transports, credential_name, last_used_at, created_at
+        FROM passkeys WHERE credential_id = $id".query_opt<Stored>() catch { e => fail groot.api.db(e) }
+    let .Some(p) = row else { fail groot.api.unauthorized("Passkey not found") }
+    let checked = try { verify_assertion(site(), parse_credential(response)?, challenge, p.public_key, p.counter)? } catch {
+        Refused { why } => fail groot.api.unauthorized("$failed: $why")
+    }
+    let .Some(counter) = checked else { fail groot.api.unauthorized(failed) }
+    let user = groot.auth.user_by_id(p.user_id)? ?? fail groot.api.unauthorized("User not found")
+    let now = groot.time.now_ms()
+    // Two sign-ins at the same counter value can't both move it.
+    let moved = sql"UPDATE passkeys SET counter = $counter, last_used_at = $now, updated_at = $now
+        WHERE id = ${p.id} AND (counter < $counter OR (counter = 0 AND $counter = 0))".exec() catch { e => fail groot.api.db(e) }
+    if moved == 0 { fail groot.api.unauthorized(failed) }
+    std.Log.info("signed in with a passkey", [.Int("userId", user.id), .Int("passkeyId", p.id)])
+    user
+}
+
+/// The user's passkeys, newest first.
+pub fn list(user_id: i64) -> Vec<Passkey> needs { sql.Db, std.Log } fails { http.Answered } {
+    let rows = passkeys_of(user_id)?
+    let total = rows.len().to_i64()
+    rows.map { p => p.summary(total) }
+}
+
+/// Removes one of the user's passkeys, but never the last.
+pub fn delete(user_id: i64, id: i64) needs { sql.Db, std.Log } fails { http.Answered } {
+    let found = sql"SELECT COUNT(*) FROM passkeys WHERE id = $id AND user_id = $user_id".scalar<i64>() catch { e => fail groot.api.db(e) }
+    if found == 0 { fail groot.api.not_found("Passkey not found") }
+    // One statement, so two deletes at once can't remove the last two.
+    let gone = sql"DELETE FROM passkeys WHERE id = $id AND user_id = $user_id
+        AND EXISTS (SELECT 1 FROM passkeys WHERE user_id = $user_id AND id != $id)".exec() catch { e => fail groot.api.db(e) }
+    if gone == 0 { fail groot.api.bad_request("Cannot delete the last passkey. Please add another passkey first.") }
+    std.Log.info("passkey deleted", [.Int("userId", user_id), .Int("passkeyId", id)])
+}
+
+/// Renames one of the user's passkeys.
+pub fn rename(user_id: i64, id: i64, name: str) -> Passkey needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    let now = groot.time.now_ms()
+    let row = sql"UPDATE passkeys SET credential_name = $name, updated_at = $now WHERE id = $id AND user_id = $user_id
+        RETURNING id, user_id, credential_id, public_key, counter, device_type, backed_up, transports, credential_name, last_used_at, created_at".returning_opt<Stored>() catch { e => fail groot.api.db(e) }
+    let .Some(p) = row else { fail groot.api.not_found("Passkey not found") }
+    p.summary(count(user_id)?)
+}

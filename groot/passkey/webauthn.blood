@@ -1,0 +1,217 @@
+/// The checks a site makes on what a browser's WebAuthn calls return (WebAuthn Level 3,
+/// sections 7.1 and 7.2).
+namespace groot.passkey
+
+/// The site credentials are verified for.
+pub struct Site {
+    /// The name a passkey prompt shows.
+    pub name: str,
+    /// The bare domain passkeys belong to.
+    pub id: str,
+    /// The full origin the browser is on.
+    pub origin: str,
+}
+
+/// What `navigator.credentials.create()` and `.get()` return, as `@simplewebauthn/browser`
+/// writes it to JSON.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Credential {
+    id: Option<str>,
+    raw_id: Option<str>,
+    @std.Json(rename: "type") kind: Option<str>,
+    response: Option<CredentialResponse>,
+    authenticator_attachment: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CredentialResponse {
+    @std.Json(rename: "clientDataJSON") client_data: Option<str>,
+    attestation_object: Option<str>,
+    authenticator_data: Option<str>,
+    signature: Option<str>,
+    transports: Option<Vec<str>>,
+}
+
+/// Decodes base64url, padded or not.
+priv fn from_b64(text: str) -> Vec<u8> fails { std.Malformed } {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '=' { end -= 1 }
+    std.enc.base64_decode_vec(std.bytes.of_str(text[0..end]), .UrlNoPad)?
+}
+
+priv fn parse_credential(raw: str) -> Credential fails { Refused } {
+    let c = std.json.decode<Credential>(raw) catch { e => fail refused("malformed credential: ${e.format()}") }
+    let id = c.id ?? ""
+    if id.is_empty() { fail refused("Missing credential ID") }
+    if id != (c.raw_id ?? "") { fail refused("Credential ID was not base64url-encoded") }
+    let kind = c.kind ?? ""
+    if kind != "public-key" { fail refused("Unexpected credential type $kind, expected \"public-key\"") }
+    let .Some(r) = c.response else { fail refused("Credential missing response") }
+    if r.client_data is .None { fail refused("Credential response clientDataJSON was not a string") }
+    c
+}
+
+/// Reads the challenge a response answers, before anything is verified, so it can be looked up.
+priv fn challenge_of(raw: str) -> str fails { Refused } {
+    let bad = "Invalid WebAuthn response: malformed clientDataJSON"
+    let c = std.json.Cursor.new(raw)
+    let encoded = c.field("response")?.field("clientDataJSON")?.as_str() catch { _ => fail refused(bad) }
+    let bytes = from_b64(encoded) catch { _ => fail refused(bad) }
+    let data = std.json.decode_bytes<ClientData>(bytes) catch { _ => fail refused(bad) }
+    let challenge = data.challenge ?? ""
+    if challenge.is_empty() { fail refused("Missing challenge in WebAuthn response") }
+    challenge
+}
+
+/// What the browser says it did.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ClientData {
+    @std.Json(rename: "type") kind: Option<str>,
+    challenge: Option<str>,
+    origin: Option<str>,
+    token_binding: Option<TokenBinding>,
+}
+
+@derive(std.Json)
+priv struct TokenBinding { status: Option<str> }
+
+/// Verifies a response's client data and returns its SHA-256.
+priv fn check_client_data(encoded: str, ceremony: str, want_type: str, challenge: str, origin: str) -> [u8; 32] fails { Refused } {
+    let raw = from_b64(encoded) catch { _ => fail refused("clientDataJSON was not base64url") }
+    let c = std.json.decode_bytes<ClientData>(raw) catch { _ => fail refused("clientDataJSON was not JSON") }
+    let kind = c.kind ?? ""
+    if kind != want_type { fail refused("Unexpected $ceremony response type: $kind") }
+    let got = c.challenge ?? ""
+    if got != challenge { fail refused("Unexpected $ceremony response challenge \"$got\", expected \"$challenge\"") }
+    let from = c.origin ?? ""
+    if from != origin { fail refused("Unexpected $ceremony response origin \"$from\", expected \"$origin\"") }
+    if c.token_binding is .Some(b) {
+        let status = b.status ?? ""
+        if status != "present" && status != "supported" && status != "not-supported" {
+            fail refused("Unexpected tokenBinding.status value of \"$status\"")
+        }
+    }
+    std.crypto.sha256(raw)
+}
+
+priv const USER_PRESENT: u8 = 0x01
+priv const USER_VERIFIED: u8 = 0x04
+/// The credential may be copied to the owner's other devices.
+priv const BACKUP_ELIGIBLE: u8 = 0x08
+priv const BACKED_UP: u8 = 0x10
+priv const HAS_CREDENTIAL: u8 = 0x40
+priv const HAS_EXTENSIONS: u8 = 0x80
+
+/// Authenticator data (WebAuthn section 6.1).
+priv struct AuthData {
+    rp_id_hash: Vec<u8>,
+    flags: u8,
+    counter: i64,
+    aaguid: Vec<u8> = [],
+    credential_id: Vec<u8> = [],
+    /// The COSE key as it was encoded.
+    public_key: Vec<u8> = [],
+}
+
+priv fn AuthData.has(a: AuthData, flag: u8) -> bool { a.flags & flag != 0 }
+
+priv fn parse_auth_data(b: [u8]) -> AuthData fails { Refused } {
+    let len = b.len()
+    if len < 37 { fail refused("Authenticator data was $len bytes, expected at least 37 bytes") }
+    let a = AuthData { rp_id_hash: b[0..32].to_vec(), flags: b[32], counter: std.bytes.load_u32_be(b, 33).to_i64() }
+    let at: u64 = 37
+    if a.has(HAS_CREDENTIAL) {
+        if len - at < 18 { fail refused("Authenticator data is too short for attested credential data") }
+        a.aaguid = b[at..at + 16].to_vec()
+        let id_len = b[at + 16].to_u64() * 256 + b[at + 17].to_u64()
+        at += 18
+        if len - at < id_len { fail refused("Authenticator data is too short for its credential ID") }
+        a.credential_id = b[at..at + id_len].to_vec()
+        at += id_len
+        let (_, used) = cbor_first(b[at..len]) catch { e => fail refused("credential public key: $e") }
+        a.public_key = b[at..at + used].to_vec()
+        at += used
+    }
+    if a.has(HAS_EXTENSIONS) {
+        let (_, used) = cbor_first(b[at..len]) catch { e => fail refused("extension data: $e") }
+        at += used
+    }
+    if at != len { fail refused("Leftover bytes detected while parsing authenticator data") }
+    a
+}
+
+priv fn check_rp_id(a: AuthData, site: Site) fails { Refused } {
+    if !std.crypto.ct_eq(a.rp_id_hash, std.crypto.sha256(std.bytes.of_str(site.id))) { fail refused("Unexpected RP ID hash") }
+}
+
+/// A new credential that passed every check.
+priv struct NewCredential {
+    /// Base64url.
+    id: str,
+    public_key: Vec<u8>,
+    counter: i64,
+    device_type: str,
+    backed_up: bool,
+    transports: Vec<str>,
+    /// `platform` for the device's own authenticator.
+    attachment: str,
+}
+
+/// Verifies what `navigator.credentials.create()` returned for `challenge`.
+priv fn verify_registration(site: Site, c: Credential, challenge: str) -> NewCredential fails { Refused } {
+    let .Some(r) = c.response else { fail refused("Credential missing response") }
+    let client_hash = check_client_data(r.client_data ?? "", "registration", "webauthn.create", challenge, site.origin)?
+    let raw = from_b64(r.attestation_object ?? "") catch { _ => fail refused("attestationObject was not base64url") }
+    if raw.is_empty() { fail refused("attestationObject was not base64url") }
+    let object = cbor_whole(raw) catch { e => fail refused("attestationObject: $e") }
+    if !(object is .Map { .. }) { fail refused("attestationObject is not a CBOR map") }
+    let format: str = if object.get_text("fmt") is .Some(.Text { v }) { v.clone() } else { "" }
+    let .Some(statement) = object.get_text("attStmt") else { fail refused("attestationObject is missing attStmt or authData") }
+    let .Map { entries } = statement else { fail refused("attestationObject is missing attStmt or authData") }
+    let .Some(.Bytes { v: auth_raw }) = object.get_text("authData") else { fail refused("attestationObject is missing attStmt or authData") }
+
+    let a = parse_auth_data(auth_raw)?
+    check_rp_id(a, site)?
+    if !a.has(USER_PRESENT) { fail refused("User presence was required, but user was not present") }
+    if !a.has(USER_VERIFIED) { fail refused("User verification was required, but user could not be verified") }
+    if a.credential_id.is_empty() { fail refused("No credential ID was provided by authenticator") }
+    let key = parse_cose(a.public_key)?
+    match format {
+        "none" => { if !entries.is_empty() { fail refused("None attestation had unexpected attestation statement") } },
+        "packed" => check_packed(statement, auth_raw, client_hash, a.aaguid, key)?,
+        _ => fail refused("Unsupported Attestation Format: $format"),
+    }
+    NewCredential {
+        id: std.enc.base64_str(a.credential_id, .UrlNoPad),
+        counter: a.counter,
+        device_type: if a.has(BACKUP_ELIGIBLE) { "multiDevice" } else { "singleDevice" },
+        backed_up: a.has(BACKED_UP),
+        transports: r.transports.clone() ?? [],
+        attachment: c.authenticator_attachment.clone() ?? "",
+        public_key: a.public_key.clone(),
+    }
+}
+
+/// Verifies what `navigator.credentials.get()` returned for `challenge` against the stored key
+/// and counter. Returns the new counter, or `.None` for a wrong signature.
+priv fn verify_assertion(site: Site, c: Credential, challenge: str, stored_key: [u8], stored_counter: i64) -> Option<i64> fails { Refused } {
+    let .Some(r) = c.response else { fail refused("Credential missing response") }
+    let client_hash = check_client_data(r.client_data ?? "", "authentication", "webauthn.get", challenge, site.origin)?
+    let auth_raw = from_b64(r.authenticator_data ?? "") catch { _ => fail refused("Credential response authenticatorData was not a base64url string") }
+    let sig = from_b64(r.signature ?? "") catch { _ => fail refused("Credential response signature was not a base64url string") }
+    let a = parse_auth_data(auth_raw)?
+    check_rp_id(a, site)?
+    if !a.has(USER_PRESENT) { fail refused("User not present during authentication") }
+    if !a.has(USER_VERIFIED) { fail refused("User verification required, but user could not be verified") }
+    let key = parse_cose(stored_key)?
+    // A counter that stands still means two copies of one authenticator. Synced passkeys always
+    // report 0.
+    if (a.counter > 0 || stored_counter > 0) && a.counter <= stored_counter {
+        fail refused("Response counter value ${a.counter} was lower than expected $stored_counter")
+    }
+    if !verified(key.alg, key.key, joined(auth_raw, client_hash), sig) { return .None }
+    .Some(a.counter)
+}

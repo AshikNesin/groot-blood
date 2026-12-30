@@ -1,0 +1,96 @@
+/// `/api/v1/passkey`: signing in with a passkey, and managing one's own.
+namespace groot.passkey
+
+/// Asking for sign-in options. The body may be empty.
+@derive(std.Json)
+pub struct AskSignIn { pub email: Option<str> = .None }
+
+@derive(std.Json)
+pub struct Answer { @std.Json(raw: true) pub response: str = "null" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Register { @std.Json(raw: true) pub response: str = "null", pub credential_name: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Rename { pub credential_name: Option<str> = .None }
+
+/// `/api/v1/passkey/login`, open to anyone.
+@derive(http.Api)
+pub service SignIn {
+    @http.post(path: "/options")
+    @http.request(req)
+    fn options(req: http.Request) -> RequestOptions fails { http.Answered }
+
+    @http.post(path: "/verify")
+    @http.body(input)
+    fn verify(input: Answer) -> http.With<groot.auth.SignedIn> fails { http.Answered }
+}
+
+pub layer SignIn.Live: SignIn needs { sql.Db, crypto.Crypto, groot.Conf, std.sys.Random, std.sys.Clock, std.Log } {
+    fn options(req: http.Request) -> RequestOptions fails { http.Answered } {
+        if !req.body_bytes().is_empty() {
+            // The email is checked and then ignored: see `sign_in_options`.
+            if req.json<AskSignIn>()?.email is .Some(email) {
+                if !groot.auth.valid_email(std.text.trim(email)) { fail groot.api.invalid("email", "Invalid email address") }
+            }
+        }
+        sign_in_options()?
+    }
+    fn verify(input: Answer) -> http.With<groot.auth.SignedIn> fails { http.Answered } {
+        groot.auth.start_session(authenticate(input.response)?)?
+    }
+}
+
+/// `/api/v1/passkey`, behind a session.
+@derive(http.Api)
+pub service Api {
+    @http.post(path: "/register/options")
+    fn register_options() -> CreationOptions fails { http.Answered }
+
+    @http.post(path: "/register/verify")
+    @http.body(input)
+    fn register_verify(input: Register) -> Passkey fails { http.Answered }
+
+    @http.get(path: "/list")
+    fn index() -> Vec<Passkey> fails { http.Answered }
+
+    @http.patch(path: "/{id}")
+    @http.body(input)
+    fn change(id: str, input: Rename) -> Passkey fails { http.Answered }
+
+    @http.delete(path: "/{id}")
+    fn remove(id: str) fails { http.Answered }
+}
+
+pub layer Api.Live: Api needs { groot.auth.Caller, sql.Db, groot.Conf, std.sys.Random, std.sys.Clock, std.Log } {
+    fn register_options() -> CreationOptions fails { http.Answered } { registration_options(groot.auth.Caller.user())? }
+    fn register_verify(input: Register) -> Passkey fails { http.Answered } {
+        let name: Option<str> = match input.credential_name {
+            .Some(n) => .Some(checked_name(n, "Too small: expected string to have >=1 characters", "Too big: expected string to have <=100 characters")?),
+            .None => .None,
+        }
+        register(groot.auth.Caller.user(), input.response, name)?
+    }
+    fn index() -> Vec<Passkey> fails { http.Answered } { list(groot.auth.Caller.user().id)? }
+    fn change(id: str, input: Rename) -> Passkey fails { http.Answered } {
+        let .Some(given) = input.credential_name else { fail groot.api.invalid("credentialName", "Invalid input: expected string, received undefined") }
+        let name = checked_name(given, "Passkey name must not be empty", "Passkey name must be at most 100 characters")?
+        rename(groot.auth.Caller.user().id, groot.api.parse_id(id)?, name)?
+    }
+    fn remove(id: str) fails { http.Answered } { delete(groot.auth.Caller.user().id, groot.api.parse_id(id)?)? }
+}
+
+/// `name` without the space around it, 1 to 100 characters as JavaScript counts them.
+priv fn checked_name(name: str, empty: str, long: str) -> str fails { http.Answered } {
+    let out = std.text.trim(name)
+    let units: u64 = 0
+    for c in out.chars() {
+        let code: u32 = c
+        units += if code > 0xffff { 2 } else { 1 }
+    }
+    if units == 0 { fail groot.api.invalid("credentialName", empty) }
+    if units > 100 { fail groot.api.invalid("credentialName", long) }
+    out
+}
