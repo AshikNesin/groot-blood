@@ -1,0 +1,6 @@
+namespace groot.logging
+
+/// The least severe level `name` lets through.
+pub fn level(name: str) -> std.log.Level {
+    match name { "trace" => .Trace, "debug" => .Debug, "info" | "" => .Info, "warn" => .Warn, _ => .Error }
+}

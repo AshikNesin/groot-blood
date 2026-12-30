@@ -1,0 +1,18 @@
+/// The app's own tables. Never edit a migration that has shipped: add the next number.
+/// Times are Unix milliseconds.
+namespace app.migrations
+
+pub fn ALL() -> Vec<groot.db.Migration> {
+    [
+        groot.db.migration(1, "001-todos", r#"
+            CREATE TABLE todos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                completed_at INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+        "#),
+    ]
+}

@@ -1,0 +1,69 @@
+/// The example feature. A feature is one folder: the functions that read and change its table
+/// (this file), its routes (`routes.blood`) and its tests. Copy it to start your own.
+namespace app.todos
+
+@derive(sql.Row, std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Todo {
+    pub id: i64,
+    pub title: str,
+    pub completed: bool,
+    /// When it was marked done; null while open.
+    pub completed_at: Option<groot.time.Time>,
+    pub created_at: groot.time.Time,
+    pub updated_at: groot.time.Time,
+}
+
+@derive(std.Json)
+pub struct NewTodo { pub title: str = "", pub completed: bool = false }
+
+/// Fields left out stay as they are.
+@derive(std.Json)
+pub struct TodoChange { pub title: Option<str> = .None, pub completed: Option<bool> = .None }
+
+priv const COLUMNS: str = "id, title, completed, completed_at, created_at, updated_at"
+
+/// Every todo, newest first.
+pub fn list() -> Vec<Todo> needs { sql.Db, std.Log } fails { http.Answered } {
+    sql"SELECT ${sql.frag(COLUMNS)} FROM todos ORDER BY created_at DESC, id DESC".query_as<Todo>() catch { e => fail groot.api.db(e) }
+}
+
+pub fn get(id: i64) -> Todo needs { sql.Db, std.Log } fails { http.Answered } {
+    let found = sql"SELECT ${sql.frag(COLUMNS)} FROM todos WHERE id = $id".query_opt<Todo>() catch { e => fail groot.api.db(e) }
+    found ?? fail missing()
+}
+
+/// Adds a todo. One created done is stamped now.
+pub fn create(input: NewTodo) -> Todo needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    if input.title.is_empty() { fail groot.api.invalid("title", "Title is required") }
+    let now = groot.time.now_ms()
+    let done_at: Option<i64> = if input.completed { .Some(now) } else { .None }
+    sql"INSERT INTO todos (title, completed, completed_at, created_at, updated_at)
+        VALUES (${input.title}, ${input.completed}, $done_at, $now, $now)
+        RETURNING ${sql.frag(COLUMNS)}".returning_one<Todo>() catch { e => fail groot.api.db(e) }
+}
+
+/// Changes the given fields. Marking a todo done stamps `completed_at` once; reopening it
+/// clears the stamp.
+pub fn update(id: i64, change: TodoChange) -> Todo needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    if change.title is .Some(t) { if t.is_empty() { fail groot.api.invalid("title", "Title is required") } }
+    let now = groot.time.now_ms()
+    let done = change.completed
+    let changed = sql"UPDATE todos SET
+            title = COALESCE(${change.title}, title),
+            completed = COALESCE($done, completed),
+            completed_at = CASE
+                WHEN $done IS NULL THEN completed_at
+                WHEN $done THEN COALESCE(completed_at, $now)
+                ELSE NULL END,
+            updated_at = $now
+        WHERE id = $id RETURNING ${sql.frag(COLUMNS)}".returning_opt<Todo>() catch { e => fail groot.api.db(e) }
+    changed ?? fail missing()
+}
+
+pub fn delete(id: i64) needs { sql.Db, std.Log } fails { http.Answered } {
+    let n = sql"DELETE FROM todos WHERE id = $id".exec() catch { e => fail groot.api.db(e) }
+    if n == 0 { fail missing() }
+}
+
+priv fn missing() -> http.Answered { groot.api.not_found("Todo not found") }

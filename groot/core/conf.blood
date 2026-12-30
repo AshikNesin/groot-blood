@@ -1,0 +1,14 @@
+namespace groot
+
+/// The environment and settings, for any code that `needs { groot.Conf }`. Each call copies:
+/// read it once at the top of a function, not in a loop.
+pub shareable service Conf {
+    fn env() -> groot.config.Env
+    fn config() -> groot.config.Config
+}
+
+/// Holds one environment and its settings for the life of the program.
+pub layer Conf.Of(move env: groot.config.Env, move config: groot.config.Config): Conf {
+    fn env() -> groot.config.Env { env.clone() }
+    fn config() -> groot.config.Config { config.clone() }
+}

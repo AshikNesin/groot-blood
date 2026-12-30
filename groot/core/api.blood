@@ -1,0 +1,227 @@
+/// The JSON contract every groot UI speaks:
+///
+///     2xx      {"success":true,"data":<payload>}
+///     4xx/5xx  {"success":false,"error":{"code":"..","message":"..","details":..}}
+///
+/// A handler returns its payload, or fails with one of the refusals below. The envelope is
+/// added once, on the way out ([[groot.api.envelope]]). A 401 with code `SESSION_INVALID`
+/// signs the browser out.
+namespace groot.api
+
+@derive(std.Json)
+priv struct ErrorBody {
+    code: str,
+    message: str,
+    @std.Json(raw: true) details: str = "null",
+}
+
+@derive(std.Json)
+priv struct PlainErrorBody { code: str, message: str }
+
+/// An answer that stops the handler: `status` with a machine-readable `code`.
+pub fn refuse(status: u16, code: str, message: str) -> http.Answered {
+    http.Answered { answer: http.Response.json(status, PlainErrorBody { code: code.clone(), message: message.clone() }) }
+}
+
+/// Like [[refuse]], with `details` given as JSON text.
+pub fn refuse_with(status: u16, code: str, message: str, details: str) -> http.Answered {
+    http.Answered { answer: http.Response.json(status, ErrorBody { code: code.clone(), message: message.clone(), details: details.clone() }) }
+}
+
+pub fn bad_request(message: str) -> http.Answered { refuse(400, "BAD_REQUEST", message) }
+pub fn unauthorized(message: str) -> http.Answered { refuse(401, "UNAUTHORIZED", message) }
+pub fn session_invalid(message: str) -> http.Answered { refuse(401, "SESSION_INVALID", message) }
+pub fn forbidden(message: str) -> http.Answered { refuse(403, "FORBIDDEN", message) }
+pub fn not_found(message: str) -> http.Answered { refuse(404, "NOT_FOUND", message) }
+pub fn conflict(message: str) -> http.Answered { refuse(409, "CONFLICT", message) }
+
+/// One field's validation message: 400 `VALIDATION_ERROR`, details `{"title":["Title is required"]}`.
+pub fn invalid(field: str, message: str) -> http.Answered {
+    let f = Fields.new()
+    f.add(field, message)
+    f.refusal()
+}
+
+/// Per-field validation messages. Use `global` for the body as a whole.
+pub struct Fields { priv items: Vec<(str, str)> }
+
+pub fn Fields.new() -> Fields { Fields { items: [] } }
+pub fn Fields.add(mut f: Fields, field: str, message: str) { f.items.push((field.clone(), message.clone())) }
+pub fn Fields.is_empty(f: Fields) -> bool { f.items.is_empty() }
+
+/// The 400 that lists every message added.
+pub fn Fields.refusal(f: Fields) -> http.Answered {
+    let names: Vec<str> = []
+    for item in f.items { if !names.contains(item.0) { names.push(item.0.clone()) } }
+    let out = "{"
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(name))
+        out.push(":[")
+        let first = true
+        for item in f.items {
+            if item.0 == name {
+                if !first { out.push(",") }
+                out.push(std.json.encode(item.1))
+                first = false
+            }
+        }
+        out.push("]")
+    }
+    out.push("}")
+    refuse_with(400, "VALIDATION_ERROR", "Validation failed", out)
+}
+
+/// Fails with the collected messages, if there are any.
+pub fn Fields.check(f: Fields) fails { http.Answered } {
+    if !f.is_empty() { fail f.refusal() }
+}
+
+/// What a database error becomes: a 409 for a duplicate, else a logged 500 that says nothing.
+pub fn db(e: sql.Error) -> http.Answered needs { std.Log } {
+    match e {
+        .UniqueViolation => conflict("Already exists"),
+        .NotFound => not_found("Not found"),
+        _ => internal("database: $e"),
+    }
+}
+
+/// Logs `cause` and answers a 500 that doesn't repeat it.
+pub fn internal(cause: str) -> http.Answered needs { std.Log } {
+    std.Log.error("request failed", [.Str("cause", cause)])
+    refuse(500, "INTERNAL_ERROR", "Internal server error")
+}
+
+/// A positive integer path parameter, else 400 (groot's `parseId`).
+pub fn parse_id(text: str) -> i64 fails { http.Answered } {
+    let n = std.text.parse_i64(text) catch { _ => fail bad_request("Invalid id format") }
+    if n < 1 || text.starts_with("+") { fail bad_request("Invalid id format") }
+    n
+}
+
+/// Marks an answer the envelope must leave alone (downloads, OAuth, other fixed formats).
+pub fn raw(move r: http.Response) -> http.Response { r.with_header(RAW, "1") }
+
+priv const RAW: str = "X-Groot-Raw"
+
+/// The value of header `name` in an answer.
+pub fn response_header(r: http.Response, name: str) -> Option<str> {
+    for line in std.text.split(r.headers, "\r\n") {
+        let colon = std.text.find(line, ":") catch { _ => continue }
+        if std.text.eq_ignore_ascii_case(line[0..colon], name) { return .Some(std.text.trim(line[colon + 1..line.len()])) }
+    }
+    .None
+}
+
+/// Removes header `name` from an answer.
+pub fn without_header(move r: http.Response, name: str) -> http.Response {
+    let kept = ""
+    for line in std.text.split(r.headers, "\r\n") {
+        if line.is_empty() { continue }
+        let colon = std.text.find(line, ":") ?? line.len()
+        if !std.text.eq_ignore_ascii_case(line[0..colon], name) { kept.push(line); kept.push("\r\n") }
+    }
+    http.Response { headers: kept, ..r }
+}
+
+/// Wraps what a handler under `/api` answered in the success or error envelope.
+pub fn envelope(move r: http.Response) -> http.Response {
+    if response_header(r, RAW) is .Some(_) { return without_header(move r, RAW) }
+    let status = r.status
+    let body: str = match r.body {
+        .Text(t) => t.clone(),
+        .Empty => "",
+        _ => return r,
+    }
+    let is_json = r.content_type.starts_with("application/json")
+    if status < 400 {
+        if status == 204 || (status >= 300 && status < 400) { return r }
+        if !is_json && !body.is_empty() && !r.content_type.is_empty() && !r.content_type.starts_with("text/plain") { return r }
+        let data = if body.is_empty() { "null" } else if is_json { move body } else { std.json.encode(body) }
+        return json_text(status, "{\"success\":true,\"data\":$data}", r.headers)
+    }
+    let error: str = if is_json { move body } else { describe(status, r.content_type, body) }
+    let out_status: u16 = if status == 422 && !is_json { 400 } else { status }
+    json_text(out_status, "{\"success\":false,\"error\":$error}", r.headers)
+}
+
+priv fn json_text(status: u16, move text: str, headers: str) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: headers.clone(), body: .Text(text) }.with_header("Cache-Control", "no-store")
+}
+
+@derive(std.Json)
+priv struct DecodeProblem { field: Option<str>, expected: str = "", found: str = "" }
+
+/// The `error` object for an answer the router wrote itself: an unread body, an unknown path.
+priv fn describe(status: u16, content_type: str, body: str) -> str {
+    if status == 422 && content_type.starts_with("application/problem+json") {
+        let p: Option<DecodeProblem> = try { .Some(std.json.decode<DecodeProblem>(body)?) } catch { _ => .None }
+        if p is .Some(d) {
+            if d.field is .Some(name) {
+                let message = if d.found == "missing value" { "Required" } else { "Invalid input: expected ${kind(d.expected)}, received ${d.found}" }
+                let details = "{${std.json.encode(name)}:[${std.json.encode(message)}]}"
+                return "{\"code\":\"VALIDATION_ERROR\",\"message\":\"Validation failed\",\"details\":$details}"
+            }
+        }
+        return "{\"code\":\"VALIDATION_ERROR\",\"message\":\"Invalid JSON body\"}"
+    }
+    let message = if body.is_empty() || content_type.starts_with("application/problem+json") { http.reason(status) } else { body.clone() }
+    std.json.encode(PlainErrorBody { code: status_code(status), message })
+}
+
+/// A Blood type name as the UI's schema library names it.
+priv fn kind(name: str) -> str {
+    match name {
+        "str" => "string",
+        "bool" => "boolean",
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => "number",
+        _ => name.clone(),
+    }
+}
+
+/// groot's code for a status: 404 is `NOT_FOUND`.
+pub fn status_code(status: u16) -> str {
+    match status {
+        413 => "PAYLOAD_TOO_LARGE",
+        429 => "RATE_LIMIT_EXCEEDED",
+        500 => "INTERNAL_ERROR",
+        _ => std.text.ascii_upper_str(http.status_error_code(status)),
+    }
+}
+
+/// The JSON API's 404 for a path no route takes.
+pub fn cannot(req: http.Request) -> http.Answered {
+    not_found("Cannot ${http.method_name(req.method())} ${path_of(req)}")
+}
+
+/// The request's path as text.
+pub fn path_of(req: http.Request) -> str { std.bytes.to_str(req.path()) ?? "/" }
+
+test "a refusal lists each field once" {
+    let f = Fields.new()
+    f.add("title", "Title is required")
+    f.add("title", "Too short")
+    f.add("done", "Invalid")
+    let http.Answered { answer } = f.refusal()
+    let out = envelope(move answer)
+    assert out.status == 400
+    assert std.bytes.to_str(out.body.as_bytes())? == "{\"success\":false,\"error\":{\"code\":\"VALIDATION_ERROR\",\"message\":\"Validation failed\",\"details\":{\"title\":[\"Title is required\",\"Too short\"],\"done\":[\"Invalid\"]}}}"
+}
+
+test "the envelope keeps raw answers and no-content answers" {
+    assert envelope(http.Response.status(204)).status == 204
+    let r = envelope(raw(http.Response.json(200, "x")))
+    assert std.bytes.to_str(r.body.as_bytes())? == "\"x\""
+    assert response_header(r, "X-Groot-Raw") is .None
+    let plain = envelope(http.Response.json(200, "x"))
+    assert std.bytes.to_str(plain.body.as_bytes())? == "{\"success\":true,\"data\":\"x\"}"
+}
+
+test "ids are positive integers" {
+    assert parse_id("12")? == 12
+    for bad in ["0", "-1", "abc", "", "1.5"] {
+        let ok = try parse_id(bad)
+        assert ok is .Err(_)
+    }
+}

@@ -1,0 +1,20 @@
+/// The app's route table: the kit's routes, then one mount per feature.
+namespace app
+
+@derive(http.Api)
+pub service Root {
+    @http.mount(path: "/")
+    fn kit(mut r: http.At<groot.Kit.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/todos")
+    fn todos(mut r: http.At<app.todos.Api.Http.Routes>) -> http.Response
+}
+
+pub layer Root.Live: Root needs { groot.Kit, sql.Db, crypto.Crypto, std.sys.Clock, std.Log } {
+    fn kit(mut r: http.At<groot.Kit.Http.Routes>) -> http.Response { groot.Kit.Http.handle(mut r) }
+
+    fn todos(mut r: http.At<app.todos.Api.Http.Routes>) -> http.Response {
+        let user = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        provide { groot.auth.Caller.Is(move user), app.todos.Api.Live } { app.todos.Api.Http.handle(mut r) }
+    }
+}

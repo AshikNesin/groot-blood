@@ -1,0 +1,30 @@
+/// `/api/v1/todos`, behind a session.
+namespace app.todos
+
+@derive(http.Api)
+pub service Api {
+    @http.get(path: "/")
+    fn index() -> Vec<Todo> fails { http.Answered }
+
+    @http.post(path: "/", status: 201)
+    @http.body(input)
+    fn add(input: NewTodo) -> Todo fails { http.Answered }
+
+    @http.get(path: "/{id}")
+    fn show(id: str) -> Todo fails { http.Answered }
+
+    @http.put(path: "/{id}")
+    @http.body(change)
+    fn change(id: str, change: TodoChange) -> Todo fails { http.Answered }
+
+    @http.delete(path: "/{id}")
+    fn remove(id: str) fails { http.Answered }
+}
+
+pub layer Api.Live: Api needs { sql.Db, std.sys.Clock, std.Log } {
+    fn index() -> Vec<Todo> fails { http.Answered } { list()? }
+    fn add(input: NewTodo) -> Todo fails { http.Answered } { create(input)? }
+    fn show(id: str) -> Todo fails { http.Answered } { get(groot.api.parse_id(id)?)? }
+    fn change(id: str, change: TodoChange) -> Todo fails { http.Answered } { update(groot.api.parse_id(id)?, change)? }
+    fn remove(id: str) fails { http.Answered } { delete(groot.api.parse_id(id)?)? }
+}

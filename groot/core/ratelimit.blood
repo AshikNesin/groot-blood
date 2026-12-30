@@ -1,0 +1,81 @@
+/// Fixed-window limits per client address, kept in memory.
+namespace groot.ratelimit
+
+/// What one request found.
+@derive(Copy)
+pub struct Hit { pub allowed: bool, pub limit: u64, pub remaining: u64, pub reset_ms: i64 }
+
+pub shareable service Limiter {
+    /// Counts one request for `key` in the limit called `name`.
+    fn hit(name: str, key: str, limit: groot.config.RateLimit) -> Hit
+}
+
+priv struct Window { count: u64, reset_at: i64 }
+priv struct Windows { by_key: std.Map<str, Window>, sweep_at: i64 }
+
+pub layer Limiter.Memory: Limiter needs { std.sys.Clock } {
+    let windows: std.sync.Mutex<Windows> = std.sync.Mutex.new(Windows { by_key: std.Map.new<str, Window>(), sweep_at: 0 })
+    defer drop_windows(move windows)
+
+    fn hit(name: str, key: str, limit: groot.config.RateLimit) -> Hit {
+        let now = groot.time.now_ms()
+        let id = "$name $key"
+        windows.with { mut w =>
+            if now >= w.sweep_at {
+                let old = std.mem.replace(mut w.by_key, std.Map.new<str, Window>())
+                w.by_key = std.Map.filter(move old, { (_k: str, v: Window) -> bool => v.reset_at > now })
+                w.sweep_at = now + 60_000
+            }
+            let count: u64 = 1
+            let reset_at = now + limit.window_ms
+            if w.by_key.get_view_str(id) is .Some(v) {
+                if v.reset_at > now { count = v.count + 1; reset_at = v.reset_at }
+            }
+            w.by_key.insert(id.clone(), Window { count, reset_at })
+            Hit { allowed: count <= limit.max, limit: limit.max, remaining: std.u64.saturating_sub(limit.max, count), reset_ms: reset_at - now }
+        }
+    }
+}
+
+priv fn drop_windows(move w: std.sync.Mutex<Windows>) { let _ = std.sync.Mutex.into_inner(move w) }
+
+/// The `RateLimit-*` headers a counted request's answer carries.
+@derive(Copy)
+pub struct Guard { priv hit: Option<Hit> }
+
+/// A guard that counted nothing.
+pub fn Guard.pass() -> Guard { Guard { hit: .None } }
+
+/// Counts a request in the limit called `name`. A client over it gets the 429.
+pub fn guard(name: str, limit: groot.config.RateLimit, message: str, code: str, req: http.Request) -> Guard needs { Limiter, groot.Conf } fails { http.Answered } {
+    let hit = Limiter.hit(name, groot.net.rate_limit_key(groot.net.client_address(req)), limit)
+    let g = Guard { hit: .Some(hit) }
+    if !hit.allowed {
+        let http.Answered { answer } = groot.api.refuse(429, code, message)
+        fail http.Answered { answer: g.stamp(answer.with_header("Retry-After", reset(hit))) }
+    }
+    g
+}
+
+/// Adds the headers to `r`.
+pub fn Guard.stamp(g: Guard, move r: http.Response) -> http.Response {
+    let .Some(hit) = g.hit else { return r }
+    r.with_header("RateLimit-Limit", "${hit.limit}")
+        .with_header("RateLimit-Remaining", "${hit.remaining}")
+        .with_header("RateLimit-Reset", reset(hit))
+}
+
+priv fn reset(hit: Hit) -> str { "${(hit.reset_ms + 999) / 1000}" }
+
+test "a window lets the limit through, then refuses" {
+    provide { std.sys.Clock.Test, Limiter.Memory } {
+        let two = groot.config.RateLimit { window_ms: 1_000, max: 2 }
+        assert Limiter.hit("a", "x", two).remaining == 1
+        assert Limiter.hit("a", "x", two).allowed
+        assert !Limiter.hit("a", "x", two).allowed
+        assert Limiter.hit("a", "y", two).allowed
+        assert Limiter.hit("b", "x", two).allowed
+        std.sys.Clock.sleep(std.time.seconds(2))
+        assert Limiter.hit("a", "x", two).allowed
+    }
+}

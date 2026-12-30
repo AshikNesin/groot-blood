@@ -1,0 +1,11 @@
+// The packages in this repository, the Blood version they need, and what
+// each fetched package may do. `blood check`, `blood test` and `blood build`
+// all read this file.
+Workspace {
+    members: ["groot", "app"]
+    toolchain: "0.0.27"
+    grants: [
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

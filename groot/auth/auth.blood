@@ -1,0 +1,204 @@
+/// Accounts and sessions.
+///
+/// A sign-in makes a random token. The browser keeps it in an `HttpOnly` cookie (a script or CLI
+/// sends it as `Authorization: Bearer`), and the database keeps only its SHA-256.
+namespace groot.auth
+
+pub const COOKIE: str = "token"
+
+/// An account as the API returns it.
+@derive(sql.Row, std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct User {
+    pub id: i64,
+    pub email: str,
+    pub name: Option<str>,
+    pub is_admin: bool,
+    pub created_at: groot.time.Time,
+}
+
+/// The signed-in user as every sign-in route returns it.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SessionUser { pub id: i64, pub email: str, pub name: Option<str>, pub is_admin: bool }
+
+/// The answer of every sign-in route.
+@derive(std.Json)
+pub struct SignedIn { pub token: str, pub user: SessionUser }
+
+/// The signed-in user, for handlers behind [[require]].
+pub service Caller {
+    fn user() -> User
+}
+
+pub layer Caller.Is(move user: User): Caller {
+    fn user() -> User { user.clone() }
+}
+
+@derive(std.Json)
+pub struct CreateUser { pub email: str = "", pub password: str = "", pub name: Option<str> = .None }
+
+@derive(std.Json)
+pub struct Login { pub email: str = "", pub password: str = "" }
+
+/// Whether `text` looks like `name@host.tld`.
+pub fn valid_email(text: str) -> bool {
+    let parts = std.text.split(text, "@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].len() < 3 { return false }
+    if parts[1].starts_with(".") || parts[1].ends_with(".") || !parts[1].contains(".") || parts[1].contains("..") { return false }
+    for b in std.bytes.of_str(text) { if b <= ' ' || b == '<' || b == '>' || b == ',' || b == '"' || b == 127 { return false } }
+    true
+}
+
+priv fn check_new(input: CreateUser) fails { http.Answered } {
+    let f = groot.api.Fields.new()
+    if !valid_email(std.text.trim(input.email)) { f.add("email", "Invalid email address") }
+    if input.password.len() < 6 { f.add("password", "Password must be at least 6 characters") }
+    if input.name is .Some(n) { if std.text.trim(n).is_empty() { f.add("name", "Name is required") } }
+    f.check()?
+}
+
+/// Adds an account. 409 when the email is taken.
+pub fn create_user(input: CreateUser, is_admin: bool) -> User needs {
+    sql.Db, crypto.Crypto, groot.Conf, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    check_new(input)?
+    let hash = groot.auth.password.hash(input.password, groot.Conf.config().password_iterations)?
+    insert_user(input, hash, is_admin) catch {
+        sql.Error.UniqueViolation => fail groot.api.conflict("User with this email already exists"),
+        e => fail groot.api.db(e),
+    }
+}
+
+priv fn insert_user(input: CreateUser, hash: str, is_admin: bool) -> User needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = groot.time.now_ms()
+    let email = std.text.lower(std.text.trim(input.email))
+    sql"INSERT INTO users (email, password, name, is_admin, created_at, updated_at)
+        VALUES ($email, $hash, ${input.name}, $is_admin, $now, $now)
+        RETURNING id, email, name, is_admin, created_at".returning_one<User>()?
+}
+
+/// Creates the first account, an admin. 403 once any account exists, also for the slower of
+/// two requests that race.
+pub fn setup(input: CreateUser) -> User needs {
+    sql.Db, crypto.Crypto, groot.Conf, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    if has_any_user()? { fail setup_done() }
+    check_new(input)?
+    let hash = groot.auth.password.hash(input.password, groot.Conf.config().password_iterations)?
+    let now = groot.time.now_ms()
+    let email = std.text.lower(std.text.trim(input.email))
+    let made = sql"INSERT INTO users (email, password, name, is_admin, created_at, updated_at)
+        SELECT $email, $hash, ${input.name}, 1, $now, $now WHERE NOT EXISTS (SELECT 1 FROM users)
+        RETURNING id, email, name, is_admin, created_at".returning_opt<User>() catch { e => fail groot.api.db(e) }
+    made ?? fail setup_done()
+}
+
+priv fn setup_done() -> http.Answered { groot.api.forbidden("Setup is already complete. Sign in instead.") }
+
+pub fn has_any_user() -> bool needs { sql.Db, std.Log } fails { http.Answered } {
+    let n = sql"SELECT EXISTS (SELECT 1 FROM users)".scalar<i64>() catch { e => fail groot.api.db(e) }
+    n == 1
+}
+
+pub fn list_users() -> Vec<User> needs { sql.Db, std.Log } fails { http.Answered } {
+    sql"SELECT id, email, name, is_admin, created_at FROM users ORDER BY id".query_as<User>() catch { e => fail groot.api.db(e) }
+}
+
+pub fn user_by_id(id: i64) -> Option<User> needs { sql.Db, std.Log } fails { http.Answered } {
+    sql"SELECT id, email, name, is_admin, created_at FROM users WHERE id = $id".query_opt<User>() catch { e => fail groot.api.db(e) }
+}
+
+/// Checks an email and a password. 401 when either is wrong.
+pub fn authenticate(input: Login) -> User needs { sql.Db, crypto.Crypto, groot.Conf, std.Log } fails { http.Answered } {
+    let f = groot.api.Fields.new()
+    let email = std.text.lower(std.text.trim(input.email))
+    if !valid_email(email) { f.add("email", "Invalid email address") }
+    if input.password.is_empty() { f.add("password", "Enter your password") }
+    f.check()?
+    let stored = sql"SELECT password FROM users WHERE email = $email".scalar_opt<str>() catch { e => fail groot.api.db(e) }
+    let user = sql"SELECT id, email, name, is_admin, created_at FROM users WHERE email = $email".query_opt<User>() catch { e => fail groot.api.db(e) }
+    match (stored, user) {
+        (.Some(hash), .Some(u)) => { if groot.auth.password.verify(input.password, hash) { return u.clone() } },
+        _ => groot.auth.password.spend(input.password, groot.Conf.config().password_iterations),
+    }
+    fail groot.api.unauthorized("Invalid email or password")
+}
+
+/// The stored form of a session token or key: its SHA-256 as hex.
+pub fn digest(token: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+}
+
+/// `n` random bytes as unpadded base64url, for tokens and keys.
+pub fn random_token(n: u64) -> str needs { std.sys.Random, std.Log } fails { http.Answered } {
+    let b = std.sys.Random.bytes(n) catch { _ => fail groot.api.internal("no random bytes") }
+    std.enc.base64_str(b, .UrlNoPad)
+}
+
+/// Signs `user` in: stores a new session and answers with its token and cookie. Every way to
+/// sign in (password, passkey) ends here.
+pub fn start_session(user: User) -> http.With<SignedIn> needs {
+    sql.Db, crypto.Crypto, groot.Conf, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let ttl = groot.Conf.config().session_ttl_ms
+    let token = random_token(32)?
+    let hash = digest(token)
+    let now = groot.time.now_ms()
+    let _ = sql"DELETE FROM sessions WHERE expires_at <= $now".exec() catch { e => fail groot.api.db(e) }
+    let _ = sql"INSERT INTO sessions (user_id, token_hash, created_at, expires_at)
+        VALUES (${user.id}, $hash, $now, ${now + ttl})".exec() catch { e => fail groot.api.db(e) }
+    let set = cookie(token, (ttl / 1000).to_u64())
+    let body = SignedIn { token, user: SessionUser { id: user.id, email: user.email.clone(), name: user.name.clone(), is_admin: user.is_admin } }
+    http.With.ok(move body).with_header("Set-Cookie", set)
+}
+
+priv fn cookie(value: str, max_age: u64) -> str needs { groot.Conf } {
+    let production = groot.Conf.env().is_production()
+    http.Cookie.format(COOKIE, value, http.CookieOptions {
+        secure: production,
+        same_site: if production { .Strict } else { .Lax },
+        max_age: .Some(max_age),
+    }) ?? ""
+}
+
+/// Ends every session of `user` and clears the cookie.
+pub fn end_sessions(user: User) -> str needs { sql.Db, groot.Conf, std.Log } fails { http.Answered } {
+    let _ = sql"DELETE FROM sessions WHERE user_id = ${user.id}".exec() catch { e => fail groot.api.db(e) }
+    cookie("", 0)
+}
+
+/// The session token a request carries: the cookie, else a Bearer header.
+pub fn read_token(req: http.Request) -> Option<str> {
+    if http.Cookie.get(req.header("Cookie") ?? "", COOKIE) is .Some(t) { if !t.is_empty() { return .Some(t.clone()) } }
+    req.bearer()
+}
+
+/// The signed-in user, or the 401 that signs the browser out.
+pub fn require(req: http.Request) -> User needs { sql.Db, crypto.Crypto, std.sys.Clock, std.Log } fails { http.Answered } {
+    let token = read_token(req) ?? fail groot.api.session_invalid("No token provided")
+    let hash = digest(token)
+    let now = groot.time.now_ms()
+    let user = sql"SELECT u.id, u.email, u.name, u.is_admin, u.created_at FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = $hash AND s.expires_at > $now".query_opt<User>() catch { e => fail groot.api.db(e) }
+    user ?? fail groot.api.session_invalid("Invalid or expired token")
+}
+
+/// 403 unless the caller is an admin.
+pub fn require_admin() needs { Caller } fails { http.Answered } {
+    if !Caller.user().is_admin { fail groot.api.forbidden("Admin access required") }
+}
+
+/// Requires the `X-Admin-Auth-Key` header to equal `ADMIN_AUTH_KEY`.
+pub fn require_admin_key(req: http.Request) needs { groot.Conf } fails { http.Answered } {
+    let got = req.header("X-Admin-Auth-Key") ?? ""
+    if got.is_empty() { fail groot.api.unauthorized("Admin authentication required") }
+    if !std.crypto.ct_eq(std.bytes.of_str(got), std.bytes.of_str(groot.Conf.env().admin_auth_key)) {
+        fail groot.api.forbidden("Invalid admin auth key")
+    }
+}
+
+test "emails" {
+    for good in ["a@b.co", "first.last+tag@example.com"] { assert valid_email(good) }
+    for bad in ["", "a", "a@b", "@b.co", "a@@b.co", "a b@c.co", "a@.co", "a@b..co"] { assert !valid_email(bad) }
+}

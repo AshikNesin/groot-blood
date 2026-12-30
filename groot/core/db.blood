@@ -1,0 +1,101 @@
+/// The SQLite file and its migrations.
+///
+/// There are two lists, each recorded in its own table, so the kit and the app both start at
+/// 001 and never collide: the kit's own (`groot/core/schema.blood`, table `groot_migrations`)
+/// and the app's (`app/src/migrations.blood`, table `migrations`).
+namespace groot.db
+
+/// One numbered schema change. Never edit one that has shipped: add the next number.
+pub struct Migration { pub number: i64, pub name: str, pub up: str }
+
+pub fn migration(number: i64, name: str, up: str) -> Migration {
+    Migration { number, name: name.clone(), up: up.clone() }
+}
+
+/// Applies the kit's migrations, then the app's. Returns the names of those that ran.
+pub fn migrate(app: [Migration]) -> Vec<str> needs { sql.Db, std.Log } fails { sql.Error } {
+    let ran = migrate_in("groot_migrations", groot.schema.MIGRATIONS())?
+    for name in migrate_in("migrations", app)? { ran.push(name.clone()) }
+    ran
+}
+
+/// Applies what `table` doesn't record yet, in the order given. Each runs in one transaction
+/// with the row that records it, so a failed one leaves nothing behind.
+pub fn migrate_in(table: str, migrations: [Migration]) -> Vec<str> needs { sql.Db, std.Log } fails { sql.Error } {
+    let _ = sql"CREATE TABLE IF NOT EXISTS ${sql.ident(table)} (
+        migration_number INTEGER PRIMARY KEY,
+        migration_name TEXT NOT NULL,
+        executed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )".exec()?
+    let done = sql"SELECT migration_number FROM ${sql.ident(table)}".query_as<Applied>()?
+    let ran: Vec<str> = []
+    for m in migrations {
+        if (done.any { d => d.migration_number == m.number }) { continue }
+        sql.tx_write { mut tx =>
+            for statement in statements(m.up) { let _ = tx.exec(sql"${sql.frag(statement)}")? }
+            let _ = tx.exec(sql"INSERT INTO ${sql.ident(table)} (migration_number, migration_name) VALUES (${m.number}, ${m.name})")?
+        }?
+        std.Log.info("applied migration", [.Str("table", table), .Str("name", m.name)])
+        ran.push(m.name.clone())
+    }
+    ran
+}
+
+@derive(sql.Row)
+priv struct Applied { migration_number: i64 }
+
+/// The statements of a script: split at each `;` outside quotes and comments. A trigger body
+/// (`BEGIN .. END;`) stays whole.
+priv fn statements(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(script)
+    let start: u64 = 0
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '\'' || b == '"' { quote = b }
+        else if b == '-' && i + 1 < bytes.len() && bytes[i + 1] == '-' {
+            while i < bytes.len() && bytes[i] != '\n' { i += 1 }
+        } else if b == ';' {
+            let part = std.text.trim(script[start..i])
+            let upper = std.text.ascii_upper_str(part)
+            if !upper.contains("CREATE TRIGGER") || upper.ends_with("END") {
+                if has_code(part) { out.push(move part) }
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    let rest = std.text.trim(script[start..script.len()])
+    if has_code(rest) { out.push(move rest) }
+    out
+}
+
+/// Whether anything is left once comment lines are gone.
+priv fn has_code(text: str) -> bool {
+    for line in std.text.split(text, "\n") {
+        let t = std.text.trim(line)
+        if !t.is_empty() && !t.starts_with("--") { return true }
+    }
+    false
+}
+
+test "statements split outside quotes, comments and triggers" {
+    let s = statements("-- a; b\nCREATE TABLE a(x TEXT DEFAULT ';'); -- c;\nCREATE TRIGGER t AFTER INSERT ON a BEGIN DELETE FROM a; END;\nSELECT 1")
+    assert s.len() == 3
+    assert s[1].ends_with("END")
+}
+
+test "each list runs once and keeps its own numbers" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        let app: Vec<Migration> = [migration(1, "001-things", "CREATE TABLE things(id INTEGER PRIMARY KEY)")]
+        assert migrate(app)?.contains("001-things")
+        assert migrate(app)?.is_empty()
+        app.push(migration(2, "002-bad", "CREATE TABLE more(id INTEGER); NOT SQL"))
+        let r = try migrate(app)
+        assert r is .Err(_)
+        assert sql"SELECT count(*) FROM sqlite_master WHERE name = 'more'".scalar<i64>()? == 0
+    }
+}

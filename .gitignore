@@ -1,0 +1,17 @@
+# build output
+/bin/
+/target/
+/.blood/
+*.o
+
+# local state
+data/
+local/
+*.db
+*.db-shm
+*.db-wal
+.env
+
+# UI
+node_modules/
+web/dist/

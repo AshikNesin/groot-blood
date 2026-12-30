@@ -1,0 +1,83 @@
+/// A key-value store in the `kv` table: JSON values with an optional expiry, and the atomic
+/// steps a queue or a one-time challenge needs. Prefix keys yourself (`"passkey:$id"`).
+namespace groot.kv
+
+priv fn expiry(ttl_ms: i64) -> Option<i64> needs { std.sys.Clock } {
+    if ttl_ms <= 0 { .None } else { .Some(groot.time.now_ms() + ttl_ms) }
+}
+
+/// The value stored under `key` as JSON text, unless it has expired.
+pub fn get_text(key: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = groot.time.now_ms()
+    sql"SELECT value FROM kv WHERE key = $key AND (expires_at IS NULL OR expires_at > $now)".scalar_opt<str>()?
+}
+
+/// The value stored under `key`. A value that isn't a `T` fails `sql.Error.Decode`.
+pub fn get<T: std.Json>(key: str) -> Option<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match get_text(key)? { .Some(text) => .Some(decoded<T>(text)?), .None => .None }
+}
+
+priv fn decoded<T: std.Json>(text: str) -> T fails { sql.Error } {
+    std.json.decode<T>(text) catch { _ => fail sql.Error.Decode }
+}
+
+/// Stores `value`. A `ttl_ms` of 0 keeps it for good.
+pub fn set<T: std.Json>(key: str, value: T, ttl_ms: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    set_text(key, std.json.encode(value), ttl_ms)?
+}
+
+/// [[set]] with the value as JSON text.
+pub fn set_text(key: str, value: str, ttl_ms: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql"INSERT INTO kv (key, value, expires_at) VALUES ($key, $value, ${expiry(ttl_ms)})
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at".exec()?
+}
+
+/// Stores `value` unless the key already holds one. Of several callers, one gets `true`.
+pub fn add<T: std.Json>(key: str, value: T, ttl_ms: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let text = std.json.encode(value)
+    sql"INSERT INTO kv (key, value, expires_at) VALUES ($key, $text, ${expiry(ttl_ms)})
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at
+        WHERE kv.expires_at IS NOT NULL AND kv.expires_at <= ${groot.time.now_ms()}".exec()? == 1
+}
+
+/// Removes `key`. `false` when there was none.
+pub fn delete(key: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM kv WHERE key = $key".exec()? > 0
+}
+
+/// Reads and removes `key` in one step, so a value is used once.
+pub fn take<T: std.Json>(key: str) -> Option<T> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = groot.time.now_ms()
+    let row = sql"DELETE FROM kv WHERE key = $key AND (expires_at IS NULL OR expires_at > $now) RETURNING key, value".returning_opt<Entry>()?
+    match row { .Some(e) => .Some(decoded<T>(e.value)?), .None => .None }
+}
+
+/// `true` at most once per `interval_ms` for `key`, however many callers ask.
+pub fn claim(key: str, interval_ms: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = groot.time.now_ms()
+    let due = now - interval_ms
+    sql"INSERT INTO kv (key, value, expires_at) VALUES ($key, ${"$now"}, NULL)
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value
+        WHERE CAST(kv.value AS INTEGER) <= $due".exec()? == 1
+}
+
+/// A stored key and its JSON text.
+@derive(sql.Row, Eq, Show)
+pub struct Entry { pub key: str, pub value: str }
+
+/// The live entries whose key starts with `prefix`, by key.
+pub fn entries(prefix: str) -> Vec<Entry> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = groot.time.now_ms()
+    sql"SELECT key, value FROM kv WHERE substr(key, 1, length($prefix)) = $prefix
+        AND (expires_at IS NULL OR expires_at > $now) ORDER BY key".query_as<Entry>()?
+}
+
+/// Removes every key that starts with `prefix`. Returns how many there were.
+pub fn clear(prefix: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM kv WHERE substr(key, 1, length($prefix)) = $prefix".exec()?
+}
+
+/// Removes what has expired. The job runner calls it now and then.
+pub fn purge_expired() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql"DELETE FROM kv WHERE expires_at IS NOT NULL AND expires_at <= ${groot.time.now_ms()}".exec()?
+}
