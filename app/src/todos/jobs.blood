@@ -1,0 +1,51 @@
+/// The todo jobs, an example for your own. Queue one from the dashboard, or in code:
+///
+/// ```
+/// let id = groot.jobs.add("todo-cleanup", app.todos.Cleanup { days_to_keep: .Some(45) })?
+/// ```
+namespace app.todos
+
+/// Every job this app runs. A new job is a name here and an arm in `run`.
+pub layer Jobs: groot.jobs.Handlers needs { sql.Db, std.sys.Clock, std.Log } {
+    fn names() -> Vec<str> { ["todo-cleanup", "todo-summary"] }
+    fn run(job: groot.jobs.Job) -> str fails { groot.jobs.Failed, sql.Error } {
+        match job.name {
+            "todo-cleanup" => groot.jobs.output(clean_up(job)?),
+            "todo-summary" => groot.jobs.output(summarize(job)?),
+            _ => fail groot.jobs.unknown(job),
+        }
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Cleanup { pub days_to_keep: Option<i64> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CleanedUp { pub deleted: i64, pub days_to_keep: i64 }
+
+/// Deletes the todos that were done more than `daysToKeep` days ago (30 unless given).
+priv fn clean_up(job: groot.jobs.Job) -> CleanedUp needs { sql.Db, std.sys.Clock, std.Log } fails { groot.jobs.Failed, sql.Error } {
+    let days = job.payload<Cleanup>()?.days_to_keep ?? 30
+    if days < 0 || days > 36_500 { fail groot.jobs.failed("daysToKeep must be 0 to 36500") }
+    let cutoff = groot.time.now_ms() - days * 86_400_000
+    let deleted = sql"DELETE FROM todos WHERE completed = 1 AND completed_at < $cutoff".exec()?
+    job.info("Todo cleanup completed", [.Int("deleted", deleted), .Int("daysToKeep", days)])
+    CleanedUp { deleted, days_to_keep: days }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Summary { pub include_completed: Option<bool> = .None }
+
+@derive(sql.Row, std.Json)
+pub struct Counts { pub total: i64, pub completed: i64, pub pending: i64 }
+
+/// Counts the todos. The counts are the job's output.
+priv fn summarize(job: groot.jobs.Job) -> Counts needs { sql.Db, std.sys.Clock, std.Log } fails { groot.jobs.Failed, sql.Error } {
+    let include = job.payload<Summary>()?.include_completed ?? true
+    let c = sql"SELECT COUNT(*) AS total, COALESCE(SUM(completed), 0) AS completed, COUNT(*) - COALESCE(SUM(completed), 0) AS pending FROM todos".query_one<Counts>()?
+    job.info("Todo summary generated", [.Int("total", c.total), .Int("completed", c.completed), .Bool("includeCompleted", include)])
+    c
+}

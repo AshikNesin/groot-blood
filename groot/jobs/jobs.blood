@@ -1,0 +1,319 @@
+/// Background jobs: a queue in the `jobs` table, run inside the app.
+///
+/// ```
+/// let id = groot.jobs.add("todo-cleanup", Cleanup { days_to_keep: .Some(45) }, delay_seconds: 60)?
+/// ```
+///
+/// An app says what its jobs do in one [[groot.jobs.Handlers]] layer. A job goes `created` →
+/// `active` → `completed`, `failed` or `cancelled`. One that fails goes back to `created` until
+/// it has used its retries, waiting twice as long each time.
+///
+/// Each state change is one `UPDATE` that names the state it starts from, so of two that race
+/// one wins and nothing is overwritten.
+///
+/// - `jobs.blood` (this file): the types, and what an app calls
+/// - `queue.blood`: the changes the runner makes
+/// - `runner.blood`: the loop that runs jobs
+/// - `cron.blood`: when a schedule fires
+/// - `routes.blood`: the dashboard's API
+namespace groot.jobs
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum State { Created, Active, Completed, Failed, Cancelled }
+
+priv fn STATES() -> Vec<State> { [.Created, .Active, .Completed, .Failed, .Cancelled] }
+
+/// The state as the database and the UI write it.
+pub fn State.text(s: State) -> str {
+    match s { .Created => "created", .Active => "active", .Completed => "completed", .Failed => "failed", .Cancelled => "cancelled" }
+}
+
+pub fn State.parse(text: str) -> Option<State> {
+    for s in STATES() { if s.text() == text { return .Some(s) } }
+    .None
+}
+
+impl sql.FromVal for State {
+    fn from_val(v: sql.Val) -> State fails { sql.Error } {
+        let text: str = sql.FromVal.from_val(v)?
+        State.parse(text) ?? fail sql.Error.Decode
+    }
+}
+
+/// What a person can do to a job from the dashboard.
+@derive(Copy, Eq, Show)
+pub enum Action { Retry, Rerun, Resume, Cancel, Delete }
+
+pub fn Action.text(a: Action) -> str {
+    match a { .Retry => "retry", .Rerun => "rerun", .Resume => "resume", .Cancel => "cancel", .Delete => "delete" }
+}
+
+/// The states an action starts from.
+pub fn Action.allowed_from(a: Action) -> Vec<State> {
+    match a {
+        .Retry => [.Failed, .Cancelled],
+        .Rerun => [.Completed, .Failed],
+        .Resume => [.Cancelled],
+        .Cancel => [.Created, .Active],
+        .Delete => STATES(),
+    }
+}
+
+/// One job.
+@derive(sql.Row, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Job {
+    pub id: str,
+    pub name: str,
+    /// What it was queued with, as JSON text (`null` when nothing). [[Job.payload]] decodes it.
+    @std.Json(raw: true) pub data: str,
+    pub state: State,
+    /// Higher runs first.
+    pub priority: i64,
+    /// How many times it may run again after it first fails.
+    pub retry_limit: i64,
+    pub retry_count: i64,
+    /// Seconds before the first retry. Each next one waits twice as long, up to a day.
+    pub retry_delay: i64,
+    /// It doesn't run before this.
+    pub run_at: groot.time.Time,
+    pub started_at: Option<groot.time.Time>,
+    pub completed_at: Option<groot.time.Time>,
+    pub created_at: groot.time.Time,
+    /// What the handler returned, as JSON text.
+    @std.Json(raw: true) pub output: str,
+    /// Why it last failed.
+    pub error: Option<str>,
+    pub singleton_key: Option<str>,
+}
+
+priv const COLUMNS: str = "id, name, COALESCE(data, 'null') AS data, state, priority, retry_limit, retry_count, retry_delay, run_at, started_at, completed_at, created_at, COALESCE(output, 'null') AS output, error, singleton_key"
+
+/// A job name that runs again and again. Each name has one schedule at most.
+@derive(sql.Row, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Schedule {
+    pub name: str,
+    pub cron: str,
+    @std.Json(raw: true) pub data: str,
+    /// An IANA name, or null for the process's own zone.
+    pub timezone: Option<str>,
+    /// When it last queued a job.
+    pub last_run_at: Option<groot.time.Time>,
+    pub created_at: groot.time.Time,
+    pub updated_at: groot.time.Time,
+}
+
+priv const SCHEDULE_COLUMNS: str = "name, cron, COALESCE(data, 'null') AS data, timezone, last_run_at, created_at, updated_at"
+
+/// A line a job logged.
+@derive(sql.Row, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LogLine {
+    pub id: i64,
+    pub job_id: str,
+    pub job_name: Option<str>,
+    pub level: str,
+    pub message: str,
+    @std.Json(raw: true) pub data: str,
+    pub timestamp: groot.time.Time,
+}
+
+/// How to queue a job. What is left out comes from the app's settings.
+pub struct Options {
+    pub retry_limit: Option<i64> = .None,
+    pub retry_delay_seconds: Option<i64> = .None,
+    /// Higher runs first.
+    pub priority: i64 = 0,
+    /// Wait this long before it runs.
+    pub delay_seconds: i64 = 0,
+    /// Only one waiting or running job per name and key: queueing a second gives the first.
+    pub singleton_key: str = "",
+}
+
+/// The data of a job that needs none.
+@derive(std.Json)
+pub struct NoData {}
+
+/// Queues a job and returns its id. `data` is what the handler gets, as JSON; pass
+/// `groot.jobs.NoData {}` for nothing. The runner starts it right away when it is due.
+pub fn add<T: std.Json>(name: str, data: T, options: Options = Options {}) -> str needs {
+    sql.Db, groot.Conf, Wake, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let job = add_text(name, std.json.encode(data), options)?
+    job.id
+}
+
+/// [[add]] with the data as JSON text. Returns the job.
+pub fn add_text(name: str, data: str, options: Options) -> Job needs {
+    sql.Db, groot.Conf, Wake, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    if name.is_empty() { fail groot.api.refuse(400, "JOB_NAME_INVALID", "Invalid job name: ") }
+    enqueue(name, data, options) catch { e => fail groot.api.db(e) }
+}
+
+pub fn get(id: str) -> Job needs { sql.Db, std.Log } fails { http.Answered } {
+    let found = sql"SELECT ${sql.frag(COLUMNS)} FROM jobs WHERE id = $id".query_opt<Job>() catch { e => fail groot.api.db(e) }
+    found ?? fail missing(id)
+}
+
+priv fn missing(id: str) -> http.Answered { groot.api.refuse(404, "JOB_NOT_FOUND", "Job not found: $id") }
+
+priv fn not_allowed(action: Action, state: State) -> http.Answered {
+    let from = std.text.join(texts(action.allowed_from()), ", ")
+    groot.api.refuse(400, "JOB_ACTION_NOT_ALLOWED", "Cannot ${action.text()} a ${state.text()} job (allowed from: $from)")
+}
+
+priv fn texts(states: Vec<State>) -> Vec<str> { states.map { s => s.text() } }
+
+/// Queues a failed or cancelled job again. It keeps its retry count, so one that has used its
+/// retries gets a single new try.
+pub fn retry(id: str) -> Job needs { sql.Db, Wake, std.sys.Clock, std.Log } fails { http.Answered } { change(.Retry, id)? }
+
+/// Queues a cancelled job again.
+pub fn resume(id: str) -> Job needs { sql.Db, Wake, std.sys.Clock, std.Log } fails { http.Answered } { change(.Resume, id)? }
+
+/// Cancels a waiting or running job. A handler that is running isn't interrupted, but what it
+/// returns is dropped.
+pub fn cancel(id: str) -> Job needs { sql.Db, Wake, std.sys.Clock, std.Log } fails { http.Answered } { change(.Cancel, id)? }
+
+priv fn change(action: Action, id: str) -> Job needs { sql.Db, Wake, std.sys.Clock, std.Log } fails { http.Answered } {
+    let now = groot.time.now_ms()
+    let set = match action {
+        .Retry => sql"state = 'created', run_at = $now, started_at = NULL, completed_at = NULL, error = NULL",
+        .Resume => sql"state = 'created', run_at = $now, started_at = NULL, completed_at = NULL",
+        _ => sql"state = 'cancelled', completed_at = $now",
+    }
+    let from = texts(action.allowed_from())
+    let changed = sql"UPDATE jobs SET $set WHERE id = $id AND state IN ${sql.list(from)}
+        RETURNING ${sql.frag(COLUMNS)}".returning_opt<Job>() catch { e => fail groot.api.db(e) }
+    let .Some(job) = changed else { fail not_allowed(action, get(id)?.state) }
+    if job.state is .Created { Wake.nudge() }
+    job
+}
+
+/// Queues a copy of a finished job and returns the copy.
+pub fn rerun(id: str) -> Job needs {
+    sql.Db, groot.Conf, Wake, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let old = get(id)?
+    if !Action.Rerun.allowed_from().contains(old.state) { fail not_allowed(.Rerun, old.state) }
+    add_text(old.name, old.data, Options {
+        priority: old.priority,
+        retry_limit: .Some(old.retry_limit),
+        retry_delay_seconds: .Some(old.retry_delay),
+    })?
+}
+
+/// Deletes a job, in any state, with its log.
+pub fn delete(id: str) needs { sql.Db, std.Log } fails { http.Answered } {
+    let n = delete_where(sql"id = $id") catch { e => fail groot.api.db(e) }
+    if n == 0 { fail missing(id) }
+}
+
+/// Deletes every job in a state, with their logs. Returns how many.
+pub fn purge(state: State) -> i64 needs { sql.Db, std.Log } fails { http.Answered } {
+    delete_where(sql"state = ${state.text()}") catch { e => fail groot.api.db(e) }
+}
+
+/// Which jobs [[list]] returns. What is empty doesn't filter.
+pub struct Filter {
+    pub state: Option<State> = .None,
+    pub name: str = "",
+    /// Part of the name or id, in any case.
+    pub search: str = "",
+    pub created_from: Option<groot.time.Time> = .None,
+    pub created_to: Option<groot.time.Time> = .None,
+    pub limit: i64 = 50,
+    pub offset: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct Page {
+    pub jobs: Vec<Job>,
+    /// How many match, on every page together.
+    pub total: i64,
+}
+
+/// Jobs, newest first.
+pub fn list(f: Filter) -> Page needs { sql.Db, std.Log } fails { http.Answered } {
+    let conditions: Vec<sql.Query> = [sql"1 = 1"]
+    if f.state is .Some(s) { conditions.push(sql"state = ${s.text()}") }
+    if !f.name.is_empty() { conditions.push(sql"name = ${f.name}") }
+    let search = std.text.trim(f.search)
+    if !search.is_empty() {
+        let part = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        let pattern = "%$part%"
+        conditions.push(sql"(name LIKE $pattern ESCAPE '\\' OR id LIKE $pattern ESCAPE '\\')")
+    }
+    if f.created_from is .Some(t) { conditions.push(sql"created_at >= $t") }
+    if f.created_to is .Some(t) { conditions.push(sql"created_at <= $t") }
+    let matching = sql.join_queries(conditions, " AND ")
+    let jobs = sql"SELECT ${sql.frag(COLUMNS)} FROM jobs WHERE $matching
+        ORDER BY created_at DESC, rowid DESC LIMIT ${f.limit} OFFSET ${f.offset}".query_as<Job>() catch { e => fail groot.api.db(e) }
+    let total = sql"SELECT COUNT(*) FROM jobs WHERE $matching".scalar<i64>() catch { e => fail groot.api.db(e) }
+    Page { jobs, total }
+}
+
+/// How many jobs are in each state.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Stats { pub created: i64, pub active: i64, pub completed: i64, pub failed: i64, pub cancelled: i64 }
+
+pub fn stats() -> Stats needs { sql.Db, std.Log } fails { http.Answered } {
+    sql"SELECT COUNT(*) FILTER (WHERE state = 'created') AS created,
+        COUNT(*) FILTER (WHERE state = 'active') AS active,
+        COUNT(*) FILTER (WHERE state = 'completed') AS completed,
+        COUNT(*) FILTER (WHERE state = 'failed') AS failed,
+        COUNT(*) FILTER (WHERE state = 'cancelled') AS cancelled FROM jobs".query_one<Stats>() catch { e => fail groot.api.db(e) }
+}
+
+/// The names the app handles and those in the queue, sorted.
+pub fn available() -> Vec<str> needs { sql.Db, Handlers, std.Log } fails { http.Answered } {
+    let names = sql.column<str>(sql"SELECT DISTINCT name FROM jobs") catch { e => fail groot.api.db(e) }
+    for n in Handlers.names() { if !names.contains(n) { names.push(n.clone()) } }
+    names.sort()
+    names
+}
+
+/// A job's log lines after the line `after_id` (0: from the first), oldest first.
+pub fn logs(id: str, after_id: i64 = 0, limit: i64 = 500) -> Vec<LogLine> needs { sql.Db, std.Log } fails { http.Answered } {
+    sql"SELECT id, job_id, job_name, level, message, COALESCE(data, 'null') AS data, timestamp FROM job_logs
+        WHERE job_id = $id AND id > $after_id ORDER BY id LIMIT $limit".query_as<LogLine>() catch { e => fail groot.api.db(e) }
+}
+
+/// Runs `name` on a cron schedule, in place of the one it has. `data` is JSON text. `timezone`
+/// is an IANA name, or `""` for the process's own zone. Changing a schedule keeps when it last
+/// ran, so a run it already made isn't made again.
+pub fn schedule(name: str, cron: str, data: str = "null", timezone: str = "") -> Schedule needs {
+    sql.Db, std.sys.Fs, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    if name.is_empty() { fail groot.api.refuse(400, "JOB_NAME_INVALID", "Invalid job name: ") }
+    let _ = next_run(cron, groot.time.Time.at(groot.time.now_ms()), timezone) catch {
+        BadCron { message } => fail groot.api.refuse(400, "JOB_SCHEDULE_VALIDATION_ERROR", "Invalid cron expression: $message"),
+    }
+    let now = groot.time.now_ms()
+    let saved = sql"INSERT INTO job_schedules (name, cron, data, timezone, created_at, updated_at)
+        VALUES ($name, $cron, ${or_null(data, "null")}, ${or_null(timezone, "")}, $now, $now)
+        ON CONFLICT (name) DO UPDATE SET cron = excluded.cron, data = excluded.data, timezone = excluded.timezone, updated_at = excluded.updated_at
+        RETURNING ${sql.frag(SCHEDULE_COLUMNS)}".returning_one<Schedule>() catch { e => fail groot.api.db(e) }
+    std.Log.info("job scheduled", [.Str("jobName", name), .Str("cron", cron)])
+    saved
+}
+
+/// Every schedule, by name.
+pub fn schedules() -> Vec<Schedule> needs { sql.Db, std.Log } fails { http.Answered } {
+    all_schedules() catch { e => fail groot.api.db(e) }
+}
+
+/// Stops running `name` on its schedule. Jobs it already queued stay.
+pub fn unschedule(name: str) needs { sql.Db, std.Log } fails { http.Answered } {
+    let n = sql"DELETE FROM job_schedules WHERE name = $name".exec() catch { e => fail groot.api.db(e) }
+    if n == 0 { fail groot.api.not_found("Schedule not found: $name") }
+    std.Log.info("job schedule removed", [.Str("jobName", name)])
+}
+
+/// `text`, or `NULL` when it is `empty`.
+priv fn or_null(text: str, empty: str) -> Option<str> {
+    if text == empty || text.is_empty() { .None } else { .Some(text.clone()) }
+}

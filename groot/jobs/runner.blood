@@ -1,0 +1,187 @@
+/// The runner: a loop beside the server that starts due jobs, up to `batch_size` at once.
+///
+/// It looks at the queue every `poll_ms`, and right away when [[Wake]] is nudged: a request
+/// queued a job, or a job ended and left room for the next.
+namespace groot.jobs
+
+/// Lets code that queues a job wake the runner. `Wake.None` fits a test or an app that runs no
+/// jobs: they wait for the next look.
+pub shareable service Wake default Wake.None {
+    fn nudge()
+    /// Waits for a nudge, or until `timeout_ns` has passed. For the runner.
+    fn wait(timeout_ns: u64)
+}
+
+pub layer Wake.None: Wake {
+    fn nudge() {}
+    fn wait(timeout_ns: u64) {
+        let never = std.sync.WaitFlag.new()
+        let _ = never.wait_timeout(timeout_ns)
+        never.close()
+    }
+}
+
+/// Holds one nudge: more before the runner looks change nothing.
+pub layer Wake.Live: Wake {
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    defer close_bell(move bell)
+
+    fn nudge() { let _ = bell.try_send(true) }
+    fn wait(timeout_ns: u64) { let _ = bell.recv_timeout(timeout_ns) }
+}
+
+priv fn close_bell(move bell: std.sync.Channel<bool>) { bell.release() }
+
+/// An app or a test without jobs: no handlers and no one to wake.
+pub layer Off = { Handlers.None, Wake.None }
+
+/// Runs the app's jobs beside the server. It does nothing when `jobs.enabled` is off.
+pub layer Runner: groot.Background needs {
+    sql.Db, groot.Conf, Handlers, Wake, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.Log,
+} {
+    fn run(stop: std.sync.WaitFlag) { serve(stop) }
+}
+
+priv fn serve(stop: std.sync.WaitFlag) needs {
+    sql.Db, groot.Conf, Handlers, Wake, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.Log,
+} {
+    let settings = groot.Conf.config().jobs
+    if !settings.enabled { std.Log.info("jobs are off"); return }
+    let poll = std.num.max(settings.poll_ms, 100).to_u64() * 1_000_000
+    let width = std.num.clamp(settings.batch_size, 1, MAX_AT_ONCE)
+    let jobs = std.sync.Channel.new<Job>(width)
+    defer jobs.release()
+    // The ids of the jobs that run here now.
+    let busy: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    defer drop_ids(move busy)
+    std.Log.info("job runner started", [.Uint("handlers", Handlers.names().len()), .Uint("atOnce", width), .Int("pollMs", settings.poll_ms)])
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..width { workers.push_linear(fork { work(jobs, busy) }) }
+        let stopper = fork { ring_on(stop) }
+        while !stop.is_set() {
+            let ids = busy.with { mut b => b.clone() }
+            let found = look(std.u64.saturating_sub(width, ids.len()).to_i64(), ids)
+            for job in move found.jobs {
+                busy.with { mut b => b.push(job.id.clone()) }
+                let _ = jobs.send(move job)
+            }
+            Wake.wait(poll)
+        }
+        // Jobs that have started get to finish.
+        jobs.close()
+        for w in move workers { w.join_ok() }
+        stopper.join_ok()
+    }
+}
+
+priv const MAX_AT_ONCE: u64 = 64
+
+priv fn drop_ids(move busy: std.sync.Mutex<Vec<str>>) { let _ = std.sync.Mutex.into_inner(move busy) }
+
+/// The runner sleeps on [[Wake]], so a stop rings it too.
+priv fn ring_on(stop: std.sync.WaitFlag) needs { Wake } {
+    while !stop.wait_timeout(3_600_000_000_000) {}
+    Wake.nudge()
+}
+
+/// Runs jobs one after another until the runner closes `jobs`.
+priv fn work(jobs: std.sync.Channel<Job>, busy: std.sync.Mutex<Vec<str>>) needs { sql.Db, Handlers, Wake, std.sys.Clock, std.Log } {
+    loop {
+        let job = jobs.recv() catch { _ => return }
+        let _ = run_job(job)
+        busy.with { mut b => b.retain { id => id != job.id } }
+        Wake.nudge()
+        continue
+    }
+}
+
+priv struct Look { scheduled: u64, jobs: Vec<Job> }
+
+/// One look at the queue: queues what is scheduled, recovers what a crash left, cleans up and
+/// claims up to `room` jobs. A database error is logged, and the next look tries again.
+priv fn look(room: i64, busy: Vec<str>) -> Look needs {
+    sql.Db, groot.Conf, Handlers, Wake, std.sys.Fs, std.sys.Random, std.sys.Clock, std.Log,
+} {
+    let found = Look { scheduled: 0, jobs: [] }
+    try {
+        found.scheduled = queue_scheduled()?
+        recover(busy)?
+        clean_up()?
+        found.jobs = claim(room, busy)?
+    } catch { e => log_problem("the job queue can't be read", "", e) }
+    found
+}
+
+/// How a try ended. `Dropped`: the job was cancelled, deleted or timed out while it ran, or its
+/// result couldn't be stored.
+@derive(Copy, Eq, Show)
+priv enum Ended { Completed, Retried, Failed, Dropped }
+
+/// Runs one claimed job and stores how it ended. It never fails.
+priv fn run_job(job: Job) -> Ended needs { sql.Db, Handlers, Wake, std.sys.Clock, std.Log } {
+    std.Log.log(.Info, "jobs", "Starting job ${job.name}", [.Str("jobId", job.id), .Str("jobName", job.name), .Int("attempt", job.attempt())])
+    keep_line(job, .Info, "Starting job ${job.name}", "{\"data\":${job.data},\"attempt\":${job.attempt()}}")
+    let start = std.sys.Clock.now()
+    let result: Result<str, str> = try { .Ok(Handlers.run(job)?) } catch {
+        Failed { message } => .Err(message),
+        http.Answered { answer } => .Err(message_of(answer)),
+        e => .Err("database: ${std.text.show<sql.Error>(e)}"),
+    }
+    let took = "${(std.sys.Clock.now() - start) / 1_000_000}ms"
+    let stored = try {
+        match result {
+            .Ok(output) => {
+                job.info("Job ${job.name} completed", [.Str("duration", took)])
+                succeed(job, output)?
+            },
+            .Err(cause) => {
+                job.error("Job ${job.name} failed", [.Str("err", cause), .Int("attempt", job.attempt()), .Str("duration", took)])
+                fail_try(job, cause)?
+            },
+        }
+    } catch { e => {
+        log_problem("a job's result was lost", job.id, e)
+        Option<Job>.None
+    } }
+    let .Some(after) = stored else { return .Dropped }
+    match after.state { .Completed => .Completed, .Created => .Retried, _ => .Failed }
+}
+
+@derive(std.Json)
+priv struct Refusal { message: str }
+
+/// The message of a refusal a handler passed on.
+priv fn message_of(answer: http.Response) -> str {
+    let body = std.bytes.to_str(answer.body.as_bytes()) ?? ""
+    let r = std.json.decode<Refusal>(body) catch { _ => return "Failed with status ${answer.status}" }
+    r.message
+}
+
+/// What one [[run_due]] did.
+@derive(Copy, Eq, Show)
+pub struct Tick {
+    pub scheduled: u64 = 0,
+    pub claimed: u64 = 0,
+    pub completed: u64 = 0,
+    pub retried: u64 = 0,
+    pub failed: u64 = 0,
+}
+
+/// Queues what is scheduled, runs the jobs that are due one after another, and returns when
+/// they have ended. The runner doesn't use it: it is for tests and one-off scripts.
+pub fn run_due(limit: i64 = 10) -> Tick needs {
+    sql.Db, groot.Conf, Handlers, Wake, std.sys.Fs, std.sys.Random, std.sys.Clock, std.Log,
+} {
+    let found = look(limit, [])
+    let t = Tick { scheduled: found.scheduled, claimed: found.jobs.len() }
+    for job in found.jobs {
+        match run_job(job) {
+            .Completed => t.completed += 1,
+            .Retried => t.retried += 1,
+            .Failed => t.failed += 1,
+            .Dropped => {},
+        }
+    }
+    t
+}

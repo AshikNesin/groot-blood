@@ -1,0 +1,305 @@
+/// `/api/v1/jobs`: the dashboard's API, for signed-in admins (see `Kit.Live.jobs`).
+namespace groot.jobs
+
+/// The most one request may ask for.
+priv const MAX_RETRIES: i64 = 100
+priv const MAX_DELAY_SECONDS: i64 = 31_536_000
+priv const MAX_PRIORITY: i64 = 1_000_000
+priv const MAX_BULK: u64 = 500
+priv const MAX_LIST: i64 = 500
+priv const MAX_LOGS: i64 = 500
+/// The largest whole number JavaScript holds exactly.
+priv const MAX_WHOLE: i64 = 9_007_199_254_740_991
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewJob {
+    pub job_name: Option<str> = .None,
+    @std.Json(raw: true) pub data: str = "",
+    pub options: Option<NewJobOptions> = .None,
+}
+
+/// Numbers may come as text (`"5"`), as a form sends them, so they are read by hand.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewJobOptions {
+    @std.Json(raw: true) pub retry_limit: str = "",
+    @std.Json(raw: true) pub retry_delay_seconds: str = "",
+    @std.Json(raw: true) pub priority: str = "",
+    @std.Json(raw: true) pub delay_seconds: str = "",
+    pub singleton_key: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Queued {
+    pub job_id: str,
+    pub job_name: str,
+    @std.Json(raw: true, omit_empty: true) pub data: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RerunMany { pub job_ids: Option<Vec<str>> = .None }
+
+/// How the rerun of one job went.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RerunResult {
+    pub job_id: str,
+    pub success: bool,
+    @std.Json(omit_empty: true) pub new_job_id: Option<str> = .None,
+    @std.Json(omit_empty: true) pub error: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewSchedule {
+    pub job_name: Option<str> = .None,
+    pub cron: Option<str> = .None,
+    @std.Json(raw: true) pub data: str = "",
+    pub options: Option<NewScheduleOptions> = .None,
+}
+
+@derive(std.Json)
+pub struct NewScheduleOptions { pub timezone: Option<str> = .None }
+
+@derive(std.Json)
+pub struct Success { pub success: bool = true }
+@derive(std.Json)
+pub struct Count { pub count: i64 }
+@derive(std.Json)
+pub struct Names { pub jobs: Vec<str> }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Rerun { pub new_job_id: str }
+
+@derive(http.Api)
+pub service Api {
+    @http.get(path: "/")
+    @http.request(req)
+    fn index(req: http.Request) -> Page fails { http.Answered }
+
+    @http.post(path: "/", status: 201)
+    @http.body(input)
+    fn create(input: NewJob) -> Queued fails { http.Answered }
+
+    @http.post(path: "/bulk-rerun")
+    @http.body(input)
+    fn rerun_many(input: RerunMany) -> Vec<RerunResult> fails { http.Answered }
+
+    @http.get(path: "/stats")
+    fn counts() -> Stats fails { http.Answered }
+
+    @http.get(path: "/available")
+    fn names() -> Names fails { http.Answered }
+
+    @http.delete(path: "/state/{state}")
+    fn purge_state(state: str) -> Count fails { http.Answered }
+
+    @http.get(path: "/schedule")
+    fn scheduled() -> Vec<Schedule> fails { http.Answered }
+
+    @http.post(path: "/schedule", status: 201)
+    @http.body(input)
+    fn add_schedule(input: NewSchedule) -> Schedule fails { http.Answered }
+
+    // A job name may hold a slash, sent as %2F.
+    @http.delete(path: "/schedule/{job_name}", encoding: .Encoded)
+    fn remove_schedule(job_name: str) -> Success fails { http.Answered }
+
+    @http.get(path: "/{job_id}")
+    fn show(job_id: str) -> Job fails { http.Answered }
+
+    @http.delete(path: "/{job_id}")
+    fn remove(job_id: str) -> Success fails { http.Answered }
+
+    @http.get(path: "/{job_id}/logs")
+    @http.request(req)
+    fn lines(job_id: str, req: http.Request) -> Vec<LogLine> fails { http.Answered }
+
+    @http.post(path: "/{job_id}/retry")
+    fn try_again(job_id: str) -> Success fails { http.Answered }
+
+    @http.post(path: "/{job_id}/cancel")
+    fn stop(job_id: str) -> Success fails { http.Answered }
+
+    @http.post(path: "/{job_id}/resume")
+    fn go_on(job_id: str) -> Success fails { http.Answered }
+
+    @http.post(path: "/{job_id}/rerun")
+    fn run_again(job_id: str) -> Rerun fails { http.Answered }
+}
+
+pub layer Api.Live: Api needs {
+    sql.Db, groot.Conf, Handlers, Wake, std.sys.Fs, std.sys.Random, std.sys.Clock, std.Log,
+} {
+    fn index(req: http.Request) -> Page fails { http.Answered } { list(read_filter(req)?)? }
+    fn create(input: NewJob) -> Queued fails { http.Answered } { queue_one(input)? }
+    fn rerun_many(input: RerunMany) -> Vec<RerunResult> fails { http.Answered } { rerun_each(input)? }
+    fn counts() -> Stats fails { http.Answered } { stats()? }
+    fn names() -> Names fails { http.Answered } { Names { jobs: available()? } }
+    fn purge_state(state: str) -> Count fails { http.Answered } { Count { count: purge(read_state(state)?)? } }
+    fn scheduled() -> Vec<Schedule> fails { http.Answered } { schedules()? }
+    fn add_schedule(input: NewSchedule) -> Schedule fails { http.Answered } { save_schedule(input)? }
+    fn remove_schedule(job_name: str) -> Success fails { http.Answered } { unschedule(job_name)?; Success {} }
+    fn show(job_id: str) -> Job fails { http.Answered } { get(job_id)? }
+    fn remove(job_id: str) -> Success fails { http.Answered } { delete(job_id)?; Success {} }
+    fn lines(job_id: str, req: http.Request) -> Vec<LogLine> fails { http.Answered } { read_logs(job_id, req)? }
+    fn try_again(job_id: str) -> Success fails { http.Answered } { let _ = retry(job_id)?; Success {} }
+    fn stop(job_id: str) -> Success fails { http.Answered } { let _ = cancel(job_id)?; Success {} }
+    fn go_on(job_id: str) -> Success fails { http.Answered } { let _ = resume(job_id)?; Success {} }
+    fn run_again(job_id: str) -> Rerun fails { http.Answered } { Rerun { new_job_id: rerun(job_id)?.id } }
+}
+
+priv fn queue_one(input: NewJob) -> Queued needs {
+    sql.Db, groot.Conf, Wake, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let f = groot.api.Fields.new()
+    let name = required(mut f, "jobName", input.job_name)
+    let o = Options {}
+    if input.options is .Some(given) {
+        o.retry_limit = whole(mut f, "options.retryLimit", given.retry_limit, 0, MAX_RETRIES)
+        o.retry_delay_seconds = whole(mut f, "options.retryDelaySeconds", given.retry_delay_seconds, 0, MAX_DELAY_SECONDS)
+        o.priority = whole(mut f, "options.priority", given.priority, -MAX_PRIORITY, MAX_PRIORITY) ?? 0
+        o.delay_seconds = whole(mut f, "options.delaySeconds", given.delay_seconds, 0, MAX_DELAY_SECONDS) ?? 0
+        if given.singleton_key is .Some(key) {
+            if key.is_empty() { f.add("options.singletonKey", TOO_SHORT) }
+            o.singleton_key = key.clone()
+        }
+    }
+    f.check()?
+    let job = add_text(name, input.data, o)?
+    Queued { job_id: job.id.clone(), job_name: name, data: input.data.clone() }
+}
+
+priv fn rerun_each(input: RerunMany) -> Vec<RerunResult> needs {
+    sql.Db, groot.Conf, Wake, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let ids = input.job_ids ?? fail groot.api.invalid("jobIds", "Invalid input: expected array, received undefined")
+    let f = groot.api.Fields.new()
+    if ids.is_empty() { f.add("jobIds", "Too small: expected array to have >=1 items") }
+    if ids.len() > MAX_BULK { f.add("jobIds", "Too big: expected array to have <=$MAX_BULK items") } else {
+        for i in 0..ids.len() { if ids[i].is_empty() { f.add("jobIds.$i", TOO_SHORT) } }
+    }
+    f.check()?
+    let out: Vec<RerunResult> = []
+    for id in ids {
+        out.push(try {
+            RerunResult { job_id: id.clone(), success: true, new_job_id: .Some(rerun(id)?.id) }
+        } catch {
+            http.Answered { answer } => RerunResult { job_id: id.clone(), success: false, error: .Some(message_of(answer)) },
+        })
+    }
+    out
+}
+
+priv fn save_schedule(input: NewSchedule) -> Schedule needs { sql.Db, std.sys.Fs, std.sys.Clock, std.Log } fails { http.Answered } {
+    let f = groot.api.Fields.new()
+    let name = required(mut f, "jobName", input.job_name)
+    let cron = required(mut f, "cron", input.cron)
+    let timezone = ""
+    if input.options is .Some(o) {
+        if o.timezone is .Some(t) {
+            if t.is_empty() { f.add("options.timezone", TOO_SHORT) }
+            timezone = t.clone()
+        }
+    }
+    f.check()?
+    schedule(name, cron, input.data, timezone)?
+}
+
+priv fn read_state(text: str) -> State fails { http.Answered } {
+    State.parse(text) ?? fail groot.api.bad_request("Invalid job state: $text. Valid states: ${std.text.join(texts(STATES()), ", ")}")
+}
+
+priv fn read_filter(req: http.Request) -> Filter needs { std.sys.Clock } fails { http.Answered } {
+    let query = pairs(req)?
+    let f = groot.api.Fields.new()
+    let filter = Filter { name: first(query, "name") ?? "", search: first(query, "search") ?? "" }
+    filter.limit = query_whole(mut f, query, "limit", 1, MAX_LIST) ?? 50
+    filter.offset = query_whole(mut f, query, "offset", 0, 2_147_483_647) ?? 0
+    f.check()?
+    if first(query, "state") is .Some(s) { if !s.is_empty() { filter.state = .Some(read_state(s)?) } }
+    filter.created_from = read_date(query, "startDate")?
+    filter.created_to = read_date(query, "endDate")?
+    filter
+}
+
+priv fn read_logs(id: str, req: http.Request) -> Vec<LogLine> needs { sql.Db, std.Log } fails { http.Answered } {
+    let query = pairs(req)?
+    let f = groot.api.Fields.new()
+    let after = query_whole(mut f, query, "afterId", 0, MAX_WHOLE) ?? 0
+    let limit = query_whole(mut f, query, "limit", 1, MAX_LOGS) ?? MAX_LOGS
+    f.check()?
+    logs(id, after, limit)?
+}
+
+priv fn pairs(req: http.Request) -> Vec<(str, str)> fails { http.Answered } {
+    let text = std.bytes.to_str(req.query()) catch { _ => fail groot.api.bad_request("Invalid query string") }
+    http.parse_query_pairs(text) catch { _ => fail groot.api.bad_request("Invalid query string") }
+}
+
+priv fn first(query: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in query { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
+}
+
+/// A date in the query, or `.None` when it isn't there.
+priv fn read_date(query: Vec<(str, str)>, name: str) -> Option<groot.time.Time> needs { std.sys.Clock } fails { http.Answered } {
+    let text = first(query, name) ?? ""
+    if text.is_empty() { return .None }
+    .Some(parse_date(text) ?? fail groot.api.bad_request("Invalid $name: $text"))
+}
+
+/// Reads a date as JavaScript does: `2026-01-02` is midnight in UTC, and a time without a zone
+/// is in the process's own.
+priv fn parse_date(text: str) -> Option<groot.time.Time> needs { std.sys.Clock } {
+    if text.len() == 10 { return (try groot.time.Time.parse("${text}T00:00:00Z")).ok() }
+    if text.len() < 16 || !text.is_char_boundary(16) { return .None }
+    // Seconds may be left out: 2026-01-02T03:04
+    let rest = text[16..text.len()].clone()
+    let full = if rest.starts_with(":") { text.clone() } else { "${text[0..16]}:00$rest" }
+    if (try groot.time.Time.parse(full)).ok() is .Some(t) { return .Some(t) }
+    let t = groot.time.Time.parse("${full}Z") catch { _ => return .None }
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns: t.ms * 1_000_000 }) ?? 0
+    .Some(groot.time.Time.at(t.ms - offset * 1000))
+}
+
+priv const TOO_SHORT: str = "Too small: expected string to have >=1 characters"
+
+/// A text that must be there. Adds the message to `f` and gives `""` when it isn't.
+priv fn required(mut f: groot.api.Fields, field: str, value: Option<str>) -> str {
+    let .Some(text) = value else {
+        f.add(field, "Invalid input: expected string, received undefined")
+        return ""
+    }
+    if text.is_empty() { f.add(field, TOO_SHORT) }
+    text.clone()
+}
+
+/// A whole number from JSON: a number, or a text that holds one. `.None` when it is missing or
+/// null, or after adding a message to `f`.
+priv fn whole(mut f: groot.api.Fields, field: str, json: str, lo: i64, hi: i64) -> Option<i64> {
+    if json.is_empty() || json == "null" { return .None }
+    let text = if json.starts_with("\"") { std.json.decode<str>(json) ?? "?" } else { json.clone() }
+    whole_text(mut f, field, text, lo, hi)
+}
+
+priv fn query_whole(mut f: groot.api.Fields, query: Vec<(str, str)>, name: str, lo: i64, hi: i64) -> Option<i64> {
+    let text = first(query, name) ?? return .None
+    whole_text(mut f, name, text, lo, hi)
+}
+
+priv fn whole_text(mut f: groot.api.Fields, field: str, text: str, lo: i64, hi: i64) -> Option<i64> {
+    let digits = std.text.trim(text)
+    // Text that isn't a number becomes NaN, as `Number(text)` does.
+    let n: f64 = if digits.is_empty() { 0.0 } else { std.num.parse_f64(digits) ?? 0.0 / 0.0 }
+    let problem = if std.f64.is_nan(n) { "Invalid input: expected number, received NaN" }
+        else if std.f64.is_infinite(n) || std.f64.trunc(n) != n { "Invalid input: expected int, received number" }
+        else if n < lo.to_f64() { "Too small: expected number to be >=$lo" }
+        else if n > hi.to_f64() { "Too big: expected number to be <=$hi" }
+        else { "" }
+    if !problem.is_empty() { f.add(field, problem); return .None }
+    .Some(n.to_i64())
+}

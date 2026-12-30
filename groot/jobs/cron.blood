@@ -1,0 +1,255 @@
+/// Cron expressions: when a schedule fires next.
+///
+///     [second] minute hour day-of-month month day-of-week
+///
+/// Five fields (seconds fire at 0) or six (seconds first). A field takes `*`, `?`, numbers,
+/// ranges `a-b`, steps `*/n`, `a/n`, `a-b/n`, and lists `a,b`. Months take `JAN`-`DEC` and
+/// weekdays `SUN`-`SAT` (0 and 7 are Sunday). Day-of-month takes `L`, the last day. Day-of-week
+/// takes `5L`, the last Friday, and `5#2`, the second Friday. `@yearly`, `@annually`,
+/// `@monthly`, `@weekly`, `@daily`, `@midnight` and `@hourly` are short names.
+///
+/// With both a day-of-month and a day-of-week, a day matches either. Blood's own
+/// `schedule.CronSchedule` has no seconds, `L`, `#` or `?`, so the kit reads its own.
+namespace groot.jobs
+
+/// Why an expression (or a time zone) was refused.
+@derive(Eq, Show)
+pub struct BadCron { pub message: str }
+
+/// A parsed expression. In each set, bit `n` is on when the value `n` matches.
+@derive(Copy)
+pub struct Cron {
+    priv seconds: u64,
+    priv minutes: u64,
+    priv hours: u64,
+    priv days: u64,
+    priv months: u64,
+    /// Bit 0 is Sunday.
+    priv weekdays: u64,
+    priv last_day: bool,
+    /// For each weekday, bit 1..5 is "the nth of the month" and bit 6 "the last of the month".
+    priv nth: [u64; 7],
+    priv any_day: bool,
+    priv any_weekday: bool,
+}
+
+priv const LAST: u64 = 6
+priv const HOUR: i64 = 3_600
+priv const DAY: i64 = 86_400
+/// UTC offsets change on a quarter hour, so a search that moves by quarters sees each change.
+priv const QUARTER: i64 = 900
+/// An expression that hasn't fired in 30 years (February 30th) never does.
+priv const HORIZON: i64 = 946_728_000
+
+@derive(Copy)
+priv struct FieldRule { name: view str, lo: u64, hi: u64 }
+
+priv const MONTHS: str = "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC"
+priv const WEEKDAYS: str = "SUNMONTUEWEDTHUFRISAT"
+
+/// Reads an expression.
+pub fn Cron.parse(text: str) -> Cron fails { BadCron } {
+    let source = std.text.trim(text)
+    source = match std.text.ascii_lower_str(source) {
+        "@yearly" | "@annually" => "0 0 1 1 *",
+        "@monthly" => "0 0 1 * *",
+        "@weekly" => "0 0 * * 0",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@hourly" => "0 * * * *",
+        _ => source,
+    }
+    let fields = words(source)
+    if fields.len() != 5 && fields.len() != 6 {
+        fail BadCron { message: "${std.json.encode(text)} has ${fields.len()} fields; five or six space-separated fields are required" }
+    }
+    let at: u64 = fields.len() - 5
+    let c = Cron {
+        seconds: if at == 1 { values(fields[0], FieldRule { name: "second", lo: 0, hi: 59 })? } else { 1 },
+        minutes: values(fields[at], FieldRule { name: "minute", lo: 0, hi: 59 })?,
+        hours: values(fields[at + 1], FieldRule { name: "hour", lo: 0, hi: 23 })?,
+        days: 0,
+        months: 0,
+        weekdays: 0,
+        last_day: false,
+        nth: [0; 7],
+        any_day: is_any(fields[at + 2]),
+        any_weekday: is_any(fields[at + 4]),
+    }
+
+    let month_day = FieldRule { name: "day-of-month", lo: 1, hi: 31 }
+    for part in std.text.split(fields[at + 2], ",") {
+        if std.text.eq_ignore_ascii_case(part, "L") { c.last_day = true } else { c.days |= values(part, month_day)? }
+    }
+    c.months = values(fields[at + 3], FieldRule { name: "month", lo: 1, hi: 12 })?
+
+    let weekday = FieldRule { name: "day-of-week", lo: 0, hi: 7 }
+    for part in std.text.split(fields[at + 4], ",") {
+        if part.contains("#") {
+            let (day, n) = cut(part, "#")
+            let d = value(day, weekday)? % 7
+            let which = std.num.parse_u64(n) ?? 0
+            if which < 1 || which > 5 { fail BadCron { message: "day-of-week ${std.json.encode(part)}: the number after # must be 1 to 5" } }
+            c.nth[d] |= bit(which)
+        } else if part.len() > 1 && (part.ends_with("L") || part.ends_with("l")) {
+            let d = value(part[0..part.len() - 1], weekday)? % 7
+            c.nth[d] |= bit(LAST)
+        } else {
+            let found = values(part, weekday)?
+            // 7 is Sunday too.
+            c.weekdays |= (found & 0x7f) | (found >> 7)
+        }
+    }
+    c
+}
+
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in std.text.split(text.replace("\t", " ").replace("\n", " ").replace("\r", " "), " ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn bit(n: u64) -> u64 { 1u64 << n }
+priv fn has(set: u64, n: u64) -> bool { set & bit(n) != 0 }
+priv fn is_any(field: str) -> bool { field == "*" || field == "?" }
+
+/// `text` around its first `mark`: `("a", "b")` for `a#b`.
+priv fn cut(text: str, mark: str) -> (str, str) {
+    let i = std.text.find(text, mark) catch { _ => return (text.clone(), "") }
+    (text[0..i].clone(), text[i + mark.len()..text.len()].clone())
+}
+
+/// One number or name of a field.
+priv fn value(text: str, f: FieldRule) -> u64 fails { BadCron } {
+    let upper = std.text.ascii_upper_str(text)
+    if f.name == "month" { if name_index(MONTHS, upper) is .Some(i) { return i + 1 } }
+    if f.name == "day-of-week" { if name_index(WEEKDAYS, upper) is .Some(i) { return i } }
+    let n = std.num.parse_u64(text) catch { _ => fail BadCron { message: "${f.name}: ${std.json.encode(text)} is not a number" } }
+    if n < f.lo || n > f.hi { fail BadCron { message: "${f.name}: $n is out of range ${f.lo}-${f.hi}" } }
+    n
+}
+
+/// Where a three-letter name is in a list of them.
+priv fn name_index(names: str, name: str) -> Option<u64> {
+    if name.len() != 3 { return .None }
+    let i = std.text.find(names, name) catch { _ => return .None }
+    if i % 3 == 0 { .Some(i / 3) } else { .None }
+}
+
+/// The set a field (or one item of its list) selects.
+priv fn values(field: str, f: FieldRule) -> u64 fails { BadCron } {
+    let out: u64 = 0
+    for part in std.text.split(field, ",") {
+        let (range, step_text) = cut(part, "/")
+        let stepped = part.contains("/")
+        let step: u64 = 1
+        if stepped {
+            step = std.num.parse_u64(step_text) ?? 0
+            if step == 0 { fail BadCron { message: "${f.name}: step ${std.json.encode(step_text)} must be a positive number" } }
+        }
+        let from = f.lo
+        let to = f.hi
+        if range.contains("-") {
+            let (a, b) = cut(range, "-")
+            from = value(a, f)?
+            to = value(b, f)?
+            if from > to { fail BadCron { message: "${f.name}: range ${std.json.encode(range)} runs backwards" } }
+        } else if !is_any(range) {
+            from = value(range, f)?
+            if !stepped { to = from }
+        }
+        loop (v: u64 = from) {
+            out |= bit(v)
+            if step > to - v { break }
+            continue(v + step)
+        }
+    }
+    out
+}
+
+/// The first second after `after` that matches, both in Unix seconds, or `.None` when the
+/// expression never fires. `offset` gives the zone's seconds east of UTC at a Unix second.
+///
+/// A time the clocks skip in spring doesn't fire. One they repeat in autumn fires once, unless
+/// the hour is `*`.
+pub fn Cron.next(c: Cron, after: i64, offset: i64 -> i64) -> Option<i64> {
+    let every_hour = c.hours == 0xff_ffff
+    let t = after + 1
+    while t < after + HORIZON {
+        let local = t + offset(t)
+        let now = std.time.utc(std.time.Timestamp { ns: local * 1_000_000_000 })
+        let of_day = std.i64.rem_floor(local, DAY)
+        let midnight = local - of_day
+        let month = now.date.month.to_u64()
+        let day = now.date.day.to_u64()
+        let last = std.time.days_in_month(now.date.year, now.date.month).to_u64()
+        let quarter = t + QUARTER - of_day % QUARTER
+        if !has(c.months, month) {
+            t = later(from_local(midnight + (last - day + 1).to_i64() * DAY, offset), t, quarter)
+        } else if !c.takes_day(day, last, std.i64.rem_floor(midnight / DAY + 4, 7).to_u64()) {
+            t = later(from_local(midnight + DAY, offset), t, quarter)
+        } else if !has(c.hours, (of_day / HOUR).to_u64()) {
+            t = quarter
+        } else if !has(c.minutes, (of_day % HOUR / 60).to_u64()) {
+            t += 60 - of_day % 60
+        } else if !has(c.seconds, (of_day % 60).to_u64()) {
+            t += 1
+        } else if !every_hour && from_local(local, offset) < t {
+            t = quarter
+        } else {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+/// Whether a day matches: its number in the month, the month's length and its weekday (Sunday 0).
+priv fn Cron.takes_day(c: Cron, day: u64, last: u64, weekday: u64) -> bool {
+    let by_day = has(c.days, day) || (c.last_day && day == last)
+    let nth = c.nth[weekday]
+    let by_weekday = has(c.weekdays, weekday) || has(nth, (day - 1) / 7 + 1) || (has(nth, LAST) && day + 7 > last)
+    if c.any_day && c.any_weekday { true } else if c.any_day { by_weekday } else if c.any_weekday { by_day } else { by_day || by_weekday }
+}
+
+/// `next`, or `quarter` when the clocks changed and `next` isn't ahead.
+priv fn later(next: i64, t: i64, quarter: i64) -> i64 { if next > t { next } else { quarter } }
+
+/// The first Unix second at which the zone's clocks show `local`. A time they skip gives a
+/// moment before the change.
+priv fn from_local(local: i64, offset: i64 -> i64) -> i64 {
+    let before = local - offset(local - DAY)
+    let after = local - offset(local + DAY)
+    let first = if before < after { before } else { after }
+    let second = if before < after { after } else { before }
+    if first + offset(first) != local && second + offset(second) == local { second } else { first }
+}
+
+/// A time zone: an IANA name, or `""` for the zone the process runs in.
+priv enum Zone { Local, Named { zone: time.TimeZone } }
+
+priv fn Zone.load(name: str) -> Zone needs { std.sys.Fs } fails { BadCron } {
+    if name.is_empty() { return .Local }
+    if name == "UTC" { return .Named(time.TimeZone.utc()) }
+    let zone = time.load_system(name) catch { _ => fail BadCron { message: "invalid time zone ${std.json.encode(name)}" } }
+    .Named(zone)
+}
+
+priv fn Zone.offset(z: Zone, secs: i64) -> i64 needs { std.sys.Clock } {
+    match z {
+        .Named(zone) => zone.offset_at(secs).offset_secs.to_i64(),
+        // The system's own zone can't be read: UTC is what it runs in then.
+        .Local => std.sys.Clock.zone_offset(std.time.Timestamp { ns: secs * 1_000_000_000 }) ?? 0,
+    }
+}
+
+/// When `cron` fires next after `after`, in `timezone` (an IANA name such as `Asia/Kolkata`;
+/// `""` is the process's own zone). `.None` when it never does.
+pub fn next_run(cron: str, after: groot.time.Time, timezone: str) -> Option<groot.time.Time> needs { std.sys.Fs, std.sys.Clock } fails { BadCron } {
+    let parsed = Cron.parse(cron)?
+    let zone = Zone.load(timezone)?
+    match parsed.next(std.i64.div_floor(after.ms, 1000), { (secs: i64) -> i64 => zone.offset(secs) }) {
+        .Some(secs) => .Some(groot.time.Time.at(secs * 1000)),
+        .None => .None,
+    }
+}
