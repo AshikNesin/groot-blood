@@ -1,0 +1,27 @@
+# Makes a project with ./new-app from this commit and tests it. It catches what only a project that
+# fetches groot runs into, such as a missing grant.
+name: new-app
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: git tag v0.0.0-trial && ./new-app --local --tag v0.0.0-trial trial "$RUNNER_TEMP/trial"
+      - run: make -C "$RUNNER_TEMP/trial" check test

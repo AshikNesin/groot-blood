@@ -126,7 +126,7 @@ pub fn run() needs {
             jobs.close()
             pump.join_ok()
             background.join_ok()
-            hello.join_ok()
+            hello.cancel()
             for w in move workers { w.join_ok() }
         }
     }

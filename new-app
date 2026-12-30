@@ -57,6 +57,7 @@ function create(name, dir, kit, from) {
   // The UI's copy of groot comes with an upgrade here, not from a checkout of groot.
   edit(dir, "web/package.json", [/"name": "[^"]*"/, `"name": "${name}-web"`], [/,\s*"sync:groot": "[^"]*"/, ""]);
   fs.rmSync(path.join(dir, "web/scripts"), { recursive: true });
+  fs.rmSync(path.join(dir, ".github/workflows/new-app.yml"));
   edit(dir, "Dockerfile", [/^COPY groot.*\n/gm, ""]);
   edit(dir, "Makefile", [/^# .*?\. /, `# ${name}. `], [/^NAME := .*$/m, `NAME := ${name}`]);
   fs.appendFileSync(path.join(dir, "Makefile"), upgradeTarget(from.url));
