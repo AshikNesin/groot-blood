@@ -15,7 +15,7 @@ In production a line is JSON, for a log collector. Elsewhere it is a short line 
 Info and below go to stdout, warnings and errors to stderr.
 
 - **Requests.** Everything logged while a request is handled has its `reqId`, `method`, `url`, `userAgent` and `ip`. The answer carries the same id as `X-Request-Id`; a caller may send its own in that header. Work you `fork` doesn't get these fields: pass on what you need.
-- **Your own context.** `std.Log.span_at(.Error, "import", [.Str("file", name)])` puts its fields on every line until you call `.end()`. A span is only opened if its level is written, hence `.Error`.
+- **Your own context.** `let span = std.Log.span_at(.Error, "app", .None, "import", [.Str("file", name)])` puts its fields on every line until `span.end()`. A span is only opened if its level is written, hence `.Error`.
 - **Secrets.** A field named `password`, `secret`, `authorization`, `cvc`, `cvv`, `cardNumber`, `totp` or `otp` is written as `[REDACTED]`. Only the field's name is looked at, so don't put a secret in a message. To clean every text, write a layer for `groot.logging.Scrubber` and provide it in `main.blood` in place of `Scrubber.None`.
 - **Timing.** `groot.logging.performance("import", ms)` logs how long something took.
 
