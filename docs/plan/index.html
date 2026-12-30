@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>groot-blood plan review</title>
+<meta name="claude:search" content="An interactive plan for groot-blood, a boilerplate for new web apps with a server in the Blood language and a React front end. The reader switches the app between production, development and test services, picks an option for each open decision, sorts features into first version, later or skip, browses the proposed repository, and copies a written review. White page with a dark plum opening section and red accents.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Schibsted+Grotesk:wght@400;500;700;800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#170b15);--ink:light-dark(#23121f,#fbeee9);--dim:light-dark(#6a5265,#c5b0ce);--line:light-dark(#e6dbe3,#432a3e);--soft:light-dark(#fff3ec,#24131f);--red:light-dark(#c9152f,#ff7d92);--fill:#c9152f;--plum:#2a1626}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Schibsted Grotesk",system-ui,sans-serif;overflow-x:clip;padding-bottom:84px}
+section,header{padding:clamp(32px,5vw,68px) max(16px,calc((100vw - 1180px)/2))}
+section{border-top:1px solid var(--line)}
+h1{font-size:clamp(34px,5vw,52px);line-height:1.05;font-weight:800;margin:0 0 16px;letter-spacing:-.02em;text-wrap:balance}
+h2{font-size:clamp(25px,3.2vw,34px);line-height:1.12;font-weight:800;margin:0 0 10px;letter-spacing:-.015em;text-wrap:balance}
+h3{font-size:18px;line-height:1.3;margin:0 0 4px}
+p{margin:0 0 12px;max-width:68ch}.lead{color:var(--dim);margin-bottom:26px}
+a{color:var(--red)}code,pre{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:.88em}code{overflow-wrap:anywhere}
+button,textarea{font:inherit;color:inherit}button{cursor:pointer}
+:focus-visible{outline:3px solid #ff5e90;outline-offset:2px}
+header{background:var(--plum);color:#fff3ec;display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(24px,4vw,56px);align-items:center}
+header p{color:#f1d5e3;font-size:17px}header b{color:#fff}
+.world{background:#fff3ec;color:#2a1626;border-radius:14px;padding:18px;color-scheme:light}
+.seg{display:flex;flex-wrap:wrap;gap:4px}
+.seg button{min-height:44px;padding:0 14px;border:0;border-radius:8px;background:#0000;font-weight:500}
+.world .seg button{flex:1 1 auto;min-width:max-content}.world .seg{background:#f3dcd8;border-radius:10px;padding:4px;margin-bottom:14px}
+.world .seg [aria-pressed=true]{background:#2a1626;color:#fff}
+.code{background:var(--fill);color:#fff;border-radius:10px;padding:12px 14px;margin-bottom:10px}
+.code small{display:block;font-size:14px;opacity:.95}.code strong{font-size:18px}
+.wire{display:grid;grid-template-columns:minmax(0,4fr) 26px minmax(0,6fr);align-items:center;padding:9px 0;border-bottom:1px solid #ecd2cc}
+.wire:last-of-type{border:0}.wire i{height:2px;background:#dc1f3a;margin-right:8px}.wire code{font-weight:600;font-size:14px}
+.world p{color:#5b3f53;font-size:15px;margin:10px 0 0}
+nav{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line);display:flex;overflow-x:auto;padding:0 max(8px,calc((100vw - 1196px)/2))}
+nav a{flex:none;padding:12px 10px;color:var(--ink);text-decoration:none;font-weight:500}nav a:hover{color:var(--red)}
+.need{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:6px 36px;padding:16px 0;border-top:1px solid var(--line)}
+.need p{margin:0}.need h3{font-size:19px}
+.saved{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 28px;align-items:center;background:var(--soft);border-radius:14px;padding:22px;margin-top:26px}
+.saved strong{font-size:clamp(40px,6vw,64px);line-height:1;font-weight:800;color:var(--red)}
+.saved p{margin:0}.bar{grid-column:1/-1;height:14px;border-radius:7px;background:var(--line);overflow:hidden}.bar i{display:block;height:100%;width:31%;background:var(--fill)}
+.dec{padding:26px 0;border-top:1px solid var(--line)}.dec h3{font-size:22px}
+.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:12px;margin:14px 0}
+.opt{text-align:left;border:2px solid var(--line);border-radius:12px;background:var(--bg);padding:14px 16px;display:flex;flex-direction:column;gap:6px}
+.opt[aria-checked=true]{border-color:var(--red);background:var(--soft)}
+.opt b{font-size:17px}.opt em{font-style:normal;color:var(--red);font-weight:700;font-size:14px}.opt span{color:var(--dim);font-size:15px}
+textarea{width:100%;min-height:48px;font-size:16px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:10px 12px;resize:vertical}
+.feat{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 24px;align-items:center;padding:14px 0;border-top:1px solid var(--line)}
+.feat p{margin:0;color:var(--dim);font-size:15px}
+.feat .seg{border:1px solid var(--line);border-radius:10px;padding:3px;flex-wrap:nowrap}
+.feat [aria-pressed=true]{background:var(--fill);color:#fff}
+.repo{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,8fr);gap:24px;align-items:start}
+.tree button{display:block;width:100%;text-align:left;border:0;background:none;border-radius:8px;min-height:44px;padding:8px 10px;font-family:"JetBrains Mono",monospace;font-size:14px}
+.tree [aria-pressed=true]{background:var(--plum);color:#fff3ec}
+pre{background:var(--plum);color:#fbe6ee;border-radius:12px;padding:18px;overflow-x:auto;line-height:1.6;margin:0 0 10px;font-size:14px}
+.phase{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,8fr);gap:8px 36px;padding:22px 0;border-top:1px solid var(--line)}
+.phase h3{font-size:21px}.phase ul{margin:0;padding-left:20px}.phase li{margin-bottom:6px}
+.gate{background:var(--fill);color:#fff;border-radius:14px;padding:22px;margin:4px 0 26px}.gate h3{font-size:22px}.gate p{margin:0}
+.spike{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 28px;padding:14px 0;border-top:1px solid var(--line)}
+.spike small{display:block;color:var(--dim);font-size:14px}
+.end{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px}
+.go{min-height:44px;flex:none;border:0;border-radius:10px;background:var(--fill);color:#fff;font-weight:700;padding:0 20px}
+.plain{min-height:44px;border:1px solid var(--line);border-radius:10px;background:none;padding:0 16px}
+#out{white-space:pre-wrap;overflow-wrap:anywhere}
+.dock{position:fixed;inset:auto 0 0;z-index:3;background:var(--plum);color:#fff3ec;display:flex;gap:16px;align-items:center;justify-content:space-between;padding:12px max(16px,calc((100vw - 1180px)/2))}
+@media(max-width:820px){header,.repo,.phase,.need{grid-template-columns:minmax(0,1fr)}.spike{grid-template-columns:minmax(0,1fr)}.feat{grid-template-columns:minmax(0,1fr)}.tree{display:flex;overflow-x:auto}.tree button{flex:none;width:auto}}
+</style></head><body>
+<header>
+<div><h1>A Blood foundation for your new apps</h1>
+<p><b>Build groot-blood as versioned Blood packages plus a small starter app.</b> Keep groot's React interface and its <code>/api/v1</code>, so it feels like your other boilerplates.</p>
+<p>Start with six short experiments. Blood is a pre-alpha language, and two of the experiments can stop the project.</p>
+<p>Your part: check six decisions, sort the features, then copy your review back to the chat.</p></div>
+<div class="world"><div class="seg" id="modes" role="group" aria-label="Where the app runs"></div>
+<div class="code"><strong>Your todos feature</strong><small>The same code each time. It only lists what it needs.</small></div>
+<div id="wires"></div><p id="why" aria-live="polite"></p></div>
+</header>
+<nav aria-label="Sections"><a href="#needs">Reasoning</a><a href="#decisions">Decisions</a><a href="#scope">Features</a><a href="#repo">Repository</a><a href="#build">Build order</a><a href="#risks">Risks</a><a href="#review">Your review</a></nav>
+
+<section id="needs"><h2>Five things a foundation must do</h2>
+<p class="lead">I started from what your next app needs, not from a list of groot-go files to translate. Each need leads to one part of the design.</p>
+<div id="needlist"></div>
+<div class="saved"><strong>31%</strong><p>of groot-go's own packages cover areas where Blood already has an official library: MCP protocol, OTLP export, cron, config, rate limits, routing, CBOR and ZIP. That is 4,903 of 15,864 lines, tests excluded. We still write the code that connects them.</p><div class="bar" role="img" aria-label="31 percent"><i></i></div></div>
+</section>
+
+<section id="decisions"><h2>Six decisions that are yours</h2>
+<p class="lead">My pick is selected in each. Change any of them and add a note if something is off.</p><div id="decs"></div></section>
+
+<section id="scope"><h2>Sort the features</h2>
+<p class="lead">The first version is the smallest set that lets you start a real app. Things I moved to later have a specific blocker in Blood today.</p><div id="feats"></div></section>
+
+<section id="repo"><h2>What the repository looks like</h2>
+<p class="lead" id="repolead"></p>
+<div class="repo"><div class="tree" id="tree" role="group" aria-label="Files"></div><div><h3 id="fname"></h3><p id="fdesc"></p><pre id="fcode" tabindex="0"></pre><p id="fnote" style="color:var(--dim);font-size:15px">Sketch based on Blood 0.0.27's documentation. I have not compiled it.</p></div></div></section>
+
+<section id="build"><h2>Build order</h2>
+<p class="lead">Each step ends with something you can run.</p>
+<div class="gate"><h3>Step 0 decides whether we continue</h3><p>If the server freezes during a login, or a database does not survive a crash, and the fallback fails too, I stop and recommend groot-go for new apps until Blood matures.</p></div>
+<div id="spikes"></div><div id="phases" style="margin-top:26px"></div></section>
+
+<section id="risks"><h2>What could hurt you</h2>
+<p class="lead">These come from Blood's own documentation and release history.</p><div id="risklist"></div></section>
+
+<section id="review"><h2>Your review</h2>
+<p class="lead">This updates as you choose. Copy it and paste it into the chat.</p>
+<label for="general"><b>Anything else?</b></label><textarea id="general" rows="3" placeholder="For example, the first app you want to build on this"></textarea>
+<pre id="out" style="margin-top:14px" tabindex="0"></pre>
+<div class="end"><button class="go" data-copy>Copy review</button><button class="plain" id="reset">Back to recommendations</button></div></section>
+<div class="dock"><span id="count" aria-live="polite"></span><button class="go" data-copy>Copy review</button></div>
+
+<script>
+{
+const $=i=>document.getElementById(i), esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const MODES={
+ Production:{w:[['sql.Db','SQLite file on disk'],['Clock','the real time'],['Identity','a login proxy or built-in sign-in'],['Crypto','AWS-LC, a native library'],['HTTP','a real port behind Caddy']],y:'main.blood picks these once. No feature code knows which ones it got.'},
+ Development:{w:[['sql.Db','data/dev.db'],['Clock','the real time'],['Identity','built-in sign-in'],['Crypto','AWS-LC, same as production'],['HTTP','port 3000, with Vite in front']],y:'Close to production, so surprises show up on your machine.'},
+ Tests:{w:[['sql.Db','a fresh database in memory'],['Clock','a clock the test controls'],['Identity','a user the test names'],['Crypto','not reached by todos'],['HTTP','direct calls, no port']],y:'Tests call the real routes and run real SQL without opening a socket or a file.'},
+ 'Disk failure':{w:[['sql.Db','a SQLite file on a simulated disk'],['Clock','a clock the test controls'],['Identity','a user the test names'],['Crypto','not reached by todos'],['HTTP','direct calls, no port']],y:'Blood ships a disk simulator that fails on demand. We will try it under SQLite in step 0; that pairing is not something I have confirmed.'}};
+const NEEDS=[
+['Start on your feature the first day','One command creates an app with sign-in, a database, jobs, tests and a Docker image already working. Todos is the example you delete.'],
+['Send one fix to every app','The shared code is a set of packages with version tags. An app updates by changing a tag. Your code and mine never sit in the same files, so there is nothing to merge.'],
+['Survive changes in Blood','Blood published nine releases between December 22 and 30, and promises no backward compatibility before 1.0. Each groot-blood release names the one compiler version it works with.'],
+['Let you swap any part','Blood functions list the services they use. We use that in place of a dependency framework: the database, clock, sign-in and crypto are all replaceable from one file.'],
+['Give you a way out','groot-blood keeps groot-go\'s table layouts and password format. If Blood lets you down, the same database file and React code can move to groot-go, with one script to mark migrations as done.']];
+const DECS=[
+{id:'share',q:'How do your apps get the shared code?',w:'groot and groot-go copy it into each app and merge updates. Blood has Git packages with a lock file, and its docs recommend them for sharing.',o:[
+ ['Packages with version tags','An update is a version bump. The app cannot edit shared code in place; to fix it, point the app at a local copy, then send the fix here.'],
+ ['Copy and merge, like groot-go','You can patch shared code inside an app. We port or reuse a sync tool of about 3,000 lines, and every Blood syntax change can cause conflicts in every app.']]},
+{id:'login',q:'What guards a production app?',w:'Blood\'s docs say not to use its cryptography in production. AWS-LC itself is an established library, but the docs call the Blood code that connects to it unaudited.',o:[
+ ['Both, chosen per app','Built-in sign-in for private and low-risk apps. For public ones, a proxy such as oauth2-proxy signs people in, and the app trusts its header only from the proxy\'s address.'],
+ ['Built-in sign-in only','Less to build and the same as groot. Every public app then depends on unaudited code.'],
+ ['Login proxy only','Follows Blood\'s advice most closely. Every app, even a small one, needs a proxy in front.']]},
+{id:'session',q:'How do sessions work?',w:'The browser holds the session cookie and the React code never reads what is inside, so either choice works with the same interface.',o:[
+ ['Random token, stored as a hash','Signing out one device is deleting one row. It avoids Blood\'s jwt package, which is marked early and unaudited.'],
+ ['Signed JWT, like groot','The same mechanism as the other two. Signing out ends every session of the account.']]},
+{id:'passkey',q:'Do passkeys go in the first version?',w:'Most passkeys sign with a method called P-256. AWS-LC\'s Blood package does not expose it, so only Blood\'s own unaudited version is available.',o:[
+ ['Wait','Passwords and the login proxy cover the first version. The passkey page stays off.'],
+ ['Include them','Matches groot. A mistake in that unaudited code could let someone sign in as you.']]},
+{id:'pace',q:'How fast do we follow new Blood releases?',w:'Release 0.0.27 alone changed how TLS, cryptography and package permissions are set up.',o:[
+ ['Move when there is a reason','Pin 0.0.27. A weekly check builds against the latest release and reports what broke, without changing anything.'],
+ ['Follow every release','You get fixes sooner. Expect frequent repair work, recently almost daily.']]},
+{id:'use',q:'What will you run on it first?',w:'This decides how much proof we need before other apps depend on it.',o:[
+ ['A small internal app','It proves the foundation where a crash or lost hour of data is an annoyance.'],
+ ['A public app with real users','Possible behind a login proxy, with frequent backups. I would advise against it today.']]}];
+const FEATS=[
+['server','Server and health checks','Clean shutdown, request logs, groot\'s response format, and the React files served from disk.',0],
+['config','Settings from the environment','groot\'s variable names. Reports every mistake at once and refuses unsafe defaults in production.',0],
+['db','Database and migrations','SQLite. Blood\'s migrator keeps one numbered list, so shared and app migrations would block each other. We write a small two-list version.',0],
+['auth','Sign-in, sessions and first-run setup','Works with groot\'s existing login and setup pages, and limits repeated attempts.',0],
+['ui','React interface','groot\'s components, app layout and settings pages, copied unchanged as groot-go does.',0],
+['todo','Todos example','One feature that touches routes, SQL, a job and tests. It shows the pattern to copy.',0],
+['jobs','Background jobs and dashboard','Retries and schedules in UTC. Blood\'s model checker can try every order of crash, retry and cancel in a small model of the queue.',0],
+['tests','Test kit','One call gives a test the whole app in memory with a signed-in user.',0],
+['agent','Agent guide','AGENTS.md plus Blood\'s own skill, saved at the pinned version so agents write syntax that compiles.',0],
+['files','File storage','I found no multipart form parser in Blood\'s http package, which browser uploads need. We would write and fuzz one.',1],
+['mcp','MCP server','Blood has an early MCP package. Its OAuth helpers serve clients, so we would write the sign-in server ourselves.',1],
+['ai','AI model client','Needs outgoing HTTPS. Blood\'s own TLS is unaudited; the AWS-LC version needs a trial first.',1],
+['otel','Log export and phone notifications','Also need outgoing HTTPS. Until then, logs go to standard error.',1],
+['kv','Key-value store','A plain table does the same job. Add it when an app asks for it.',2]];
+const STAGE=['First version','Later','Skip'];
+const FILES=[
+['app/src/main.blood','The only file that chooses real services.',`namespace app
+
+pub fn main() fails { groot.StartError } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks,
+        crypto.awslc.Sys, crypto.awslc.Live,
+    } {
+        let env = groot.Env.load()?
+        provide {
+            sql.sqlite.Open(env.database, .{ readers: 4 }),
+            groot.Identity.Password,
+            Todos.Live,
+        } {
+            groot.migrate(app.MIGRATIONS)?
+            groot.serve(env)?
+        }
+    }
+}`],
+['app/src/todos/todos.blood','A complete feature: its data, its routes and its SQL. Blood generates the router and a typed test client from the service.',`namespace app
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Todo { pub id: i64, pub title: str, pub completed: bool }
+
+@derive(http.Api)
+pub service Todos {
+    @http.get(path: "/api/v1/todos")
+    fn list() -> Vec<Todo> fails { groot.Error }
+
+    @http.get(path: "/api/v1/todos/{id}")
+    fn get(id: i64) -> Todo fails { groot.Error }
+}
+
+pub layer Todos.Live: Todos needs { sql.Db } {
+    fn list() -> Vec<Todo> fails { groot.Error } {
+        groot.db(sql"SELECT id, title, completed FROM todos ORDER BY id DESC"
+            .query_as<Todo>())?
+    }
+
+    fn get(id: i64) -> Todo fails { groot.Error } {
+        groot.db(sql"SELECT id, title, completed FROM todos WHERE id = $id"
+            .query_one<Todo>())?
+    }
+}`],
+['app/src/todos/todos_tests.blood','Calls the real route and real SQL, with no port and no file.',`namespace app
+
+test "a missing todo answers 404" {
+    provide { groot.testing.App(app.MIGRATIONS), Todos.Live, Todos.Http.App } {
+        let reply = groot.testing.as_user("ada@example.com")
+            .get("/api/v1/todos/99")
+        assert reply.status == 404
+        assert reply.error_code() == "NOT_FOUND"
+    }
+}`],
+['app/package.blood','What the app depends on and what each package may touch. Blood refuses access that is not granted here.',''],
+['groot/','The shared packages: groot (server, sign-in, settings), groot.jobs and groot.testing.',`groot/
+  package.blood        name: "groot"
+  api/                 response format, errors, field validation
+  identity/            Password and Proxy sign-in, sessions
+  config/              environment and app settings
+  database/            two-list migrator, shared tables
+  server/              routes, health, React files, shutdown
+  jobs/package.blood     name: "groot.jobs"
+  testing/package.blood  name: "groot.testing"
+
+Rule: nothing in groot/ may use anything from app/.`],
+['web/','The React app. Pages in src/ are yours. groot\'s interface is copied from the groot repository and never edited here.',`web/
+  src/App.tsx              pages and navigation
+  src/pages/todo/          the example page
+  src/api.generated.ts     types from the server's routes
+  vendor/groot/            groot's ui, shell and jobs pages
+  vite.config.ts
+
+"make types" writes the server's OpenAPI description, then
+turns it into TypeScript. CI fails if the file is out of date.`],
+['Makefile','The same command names as groot-go.',`make dev       server on :3000, Vite on :5173
+make test      blood check, blood lint, blood test, web typecheck
+make build     React files and the server binary
+make types     refresh the TypeScript API types
+make docker    Debian-based image with both parts
+
+./new-app ../my-app     create an app from this repository`]];
+const PKG=[`Package {
+    name: "app"
+    entry: "app.main"
+    toolchain: "0.0.27"
+    deps: [
+        Dep {
+            name: "groot"
+            source: .Git {
+                url: "https://github.com/AshikNesin/groot-blood.git"
+                tag: "v0.1.0"
+                path: "groot"
+            }
+            caps: [.Clock, .Env, .Fs, .Net, .Random]
+        }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        // http, sql.sqlite, groot.jobs ...
+    ]
+    grants: [
+        // one line per package that groot itself uses
+    ]
+}`,`Package {
+    name: "app"
+    entry: "app.main"
+    toolchain: "0.0.27"
+    deps: [
+        // copied into this repository by the sync tool
+        Dep { name: "groot" }
+        Dep { name: "groot.jobs" }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+    ]
+}`];
+const SPIKES=[
+['Install Blood 0.0.27 and build in Docker','A new project passes its tests on this machine and in the image.','Set BLOOD_CPU=generic for older processors.'],
+['Make generated routes answer in groot\'s format','groot\'s login page works unchanged.','Write the router by hand; Blood supports that too.'],
+['Log in without freezing the server','Health checks stay fast while passwords are being hashed.','Move only the hashing to worker threads. If that fails, stop.'],
+['Kill the server during writes, 100 times','The official sqlite3 tool finds no damage and no confirmed write is missing.','Turn on full flushing for every commit. If that fails, stop.'],
+['Use a tagged package from a second repository','A new app builds from the tag with only the permissions listed.','Use copy and merge.'],
+['Serve the built React app','Pages load, refresh and cache correctly.','Let Caddy serve the files.']];
+const PHASES=[
+['1. One thin slice','Open the todos page, add a todo, restart, and it is still there.',['Server, settings, database, response format, React files','The todos feature and its first tests','CI and the Docker image']],
+['2. Sign-in','Set up the first account, sign in and out, change settings.',['Accounts, sessions, admin access and limits on attempts','The login option you chose above','A test that lists every route and fails if one has no guard']],
+['3. Jobs','Schedule a job, crash the server, and watch it finish after the restart.',['Queue, retries, schedules and groot\'s dashboard API','A model check of every job state']],
+['4. Prove it is a foundation','A second app starts from one command, then takes an update from v0.1.0 to v0.1.1 without touching its own code.',['The new-app command and upgrade guide','Agent guide and Blood\'s skill','The move back to groot-go, tried once for real']]];
+const RISKS=[
+['One bad line can stop the whole server','In Blood, an overflow or an out-of-range index ends the process, not just the request.','Request code uses the versions that return errors. The container restarts the server, and interrupted jobs run again, so every job must be safe to run twice.'],
+['Safe code may still corrupt memory','Blood says its ownership checker has known gaps.','Back up the database on a schedule, and keep public apps behind a proxy.'],
+['Recent writes can be lost in a power cut','That is the default for SQLite in Blood.','Production uses full flushing, which is slower.'],
+['It cannot be a single file like groot-go','I found no way to put the React files inside a Blood binary.','Ship a Docker image with the binary and the files side by side.'],
+['Blood does not take outside code changes','Its README says it accepts bug reports but not pull requests.','We work around bugs in groot/ and report them.']];
+
+const base=()=>({mode:'Production',file:0,d:Object.fromEntries(DECS.map(d=>[d.id,0])),n:{},f:Object.fromEntries(FEATS.map(f=>[f[0],f[3]])),g:''});
+const KEY='groot-blood-plan-1';
+let S=base();
+const load=x=>{if(!x||!x.d)return;const b=base();
+ for(const d of DECS)if(d.o[x.d[d.id]])b.d[d.id]=x.d[d.id];
+ for(const f of FEATS)if(STAGE[x.f?.[f[0]]])b.f[f[0]]=x.f[f[0]];
+ b.n={...x.n};b.g=x.g||'';if(MODES[x.mode])b.mode=x.mode;if(FILES[x.file])b.file=x.file;S=b};
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch{}};
+const review=()=>{let L=['groot-blood plan review',''];
+ L.push('Decisions');for(const d of DECS){const i=S.d[d.id];L.push('- '+d.q+' '+d.o[i][0]+(i?' (changed)':''));if(S.n[d.id]?.trim())L.push('  Note: '+S.n[d.id].trim())}
+ STAGE.forEach((s,i)=>L.push('',s,'- '+(FEATS.filter(f=>S.f[f[0]]===i).map(f=>f[1]+(f[3]!==i?' (moved)':'')).join('\n- ')||'nothing')));
+ if(S.g.trim())L.push('','Anything else',S.g.trim());return L.join('\n')};
+const sync=()=>{
+ for(const b of document.querySelectorAll('[data-d]')){const on=S.d[b.dataset.d]===+b.dataset.i;b.setAttribute('aria-checked',on);b.tabIndex=on?0:-1}
+ for(const b of document.querySelectorAll('[data-f]'))b.setAttribute('aria-pressed',S.f[b.dataset.f]===+b.dataset.i);
+ for(const b of document.querySelectorAll('[data-m]'))b.setAttribute('aria-pressed',S.mode===b.dataset.m);
+ for(const b of document.querySelectorAll('[data-t]'))b.setAttribute('aria-pressed',S.file===+b.dataset.t);
+ const m=MODES[S.mode];$('wires').innerHTML=m.w.map(w=>`<div class="wire"><code>${w[0]}</code><i></i><span>${w[1]}</span></div>`).join('');$('why').textContent=m.y;
+ const f=FILES[S.file];$('fname').textContent=f[0];$('fdesc').textContent=f[1];$('fcode').textContent=f[2]||PKG[S.d.share];
+ $('repolead').textContent=S.d.share?'With copy and merge, each new app carries its own copy of groot/. Pick a file to see what goes in it.':'New apps get app/ and web/ only. groot/ stays in this repository and arrives as a package. Pick a file to see what goes in it.';
+ $('out').textContent=review();
+ const c=DECS.filter(d=>S.d[d.id]).length+FEATS.filter(f=>S.f[f[0]]!==f[3]).length,n=Object.values(S.n).filter(x=>x.trim()).length+(S.g.trim()?1:0);
+ $('count').textContent=(c?c+(c>1?' changes':' change'):'All recommendations accepted')+(n?', '+n+(n>1?' notes':' note'):'');save()};
+$('modes').innerHTML=Object.keys(MODES).map(m=>`<button data-m="${m}">${m}</button>`).join('');
+$('needlist').innerHTML=NEEDS.map(n=>`<div class="need"><h3>${n[0]}</h3><p>${n[1]}</p></div>`).join('');
+$('decs').innerHTML=DECS.map(d=>`<div class="dec"><h3 id="q-${d.id}">${d.q}</h3><p>${d.w}</p><div class="opts" role="radiogroup" aria-labelledby="q-${d.id}">${d.o.map((o,i)=>`<button class="opt" role="radio" data-d="${d.id}" data-i="${i}">${i?'':'<em>My pick</em>'}<b>${o[0]}</b><span>${o[1]}</span></button>`).join('')}</div><textarea id="n-${d.id}" data-n="${d.id}" rows="1" aria-label="Note on: ${d.q}" placeholder="Add a note"></textarea></div>`).join('');
+$('feats').innerHTML=FEATS.map(f=>`<div class="feat"><div><h3>${f[1]}</h3><p>${f[2]}</p></div><div class="seg" role="group" aria-label="${f[1]}">${STAGE.map((s,i)=>`<button data-f="${f[0]}" data-i="${i}">${s}</button>`).join('')}</div></div>`).join('');
+$('tree').innerHTML=FILES.map((f,i)=>`<button data-t="${i}">${f[0]}</button>`).join('');
+$('spikes').innerHTML=SPIKES.map(s=>`<div class="spike"><h3>${s[0]}</h3><div><small>Passes when</small>${s[1]}</div><div><small>If it fails</small>${s[2]}</div></div>`).join('');
+$('phases').innerHTML=PHASES.map(p=>`<div class="phase"><h3>${p[0]}</h3><div><p><b>Done when:</b> ${p[1]}</p><ul>${p[2].map(x=>`<li>${x}</li>`).join('')}</ul></div></div>`).join('');
+$('risklist').innerHTML=RISKS.map(r=>`<div class="need"><h3>${r[0]}</h3><div><p>${r[1]}</p><p style="margin-top:6px"><b>What we do:</b> ${r[2]}</p></div></div>`).join('');
+const fields=()=>{for(const t of document.querySelectorAll('[data-n]'))t.value=S.n[t.dataset.n]||'';$('general').value=S.g};
+document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const x=b.dataset;
+ if(x.d)S.d[x.d]=+x.i;else if(x.f)S.f[x.f]=+x.i;else if(x.m)S.mode=x.m;else if(x.t)S.file=+x.t;
+ else if('copy' in x){const say=t=>{b.textContent=t;setTimeout(()=>b.textContent='Copy review',2200)};
+  const manual=()=>{getSelection().selectAllChildren($('out'));$('out').scrollIntoView({block:'center'});say('Selected, press copy')};
+  try{navigator.clipboard.writeText(review()).then(()=>say('Copied'),manual)}catch{manual()}return}
+ else if(b.id==='reset'){const k=S;S=base();S.n=k.n;S.g=k.g;S.mode=k.mode;S.file=k.file}
+ sync()});
+document.addEventListener('keydown',e=>{const b=e.target.closest?.('[role=radio]');if(!b)return;const k={ArrowRight:1,ArrowDown:1,ArrowLeft:-1,ArrowUp:-1}[e.key];if(!k)return;e.preventDefault();const a=[...b.parentNode.children];const t=a[(a.indexOf(b)+k+a.length)%a.length];t.click();t.focus()});
+document.addEventListener('input',e=>{if(e.target.dataset.n)S.n[e.target.dataset.n]=e.target.value;else if(e.target.id==='general')S.g=e.target.value;sync()});
+const start=d=>{if(d&&d.d)load(d);else try{load(JSON.parse(localStorage.getItem(KEY)))}catch{}fields();sync()};
+const hot=window.claude?.hot;hot?.snapshot?.(()=>S);
+if(hot?.ready)hot.ready(start);else start(hot?.data);
+}
+</script></body></html>
