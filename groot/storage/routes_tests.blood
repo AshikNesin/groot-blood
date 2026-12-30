@@ -28,7 +28,7 @@ test "upload, list, download, rename, delete" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.jobs.Off, groot.Kit.Http.App } {
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 let up = upload(me, [("file", .Some("hello.txt"), "hello groot"), ("file", .Some("b.txt"), "bb"), ("folder", .None, "docs/")])
                 assert up.status == 200
@@ -63,7 +63,7 @@ test "every route needs a session" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.jobs.Off, groot.Kit.Http.App } {
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
                 let routes: Vec<(http.Method, str)> = [
                     (.Get, "/files"), (.Post, "/files/upload"), (.Get, "/files/download"), (.Delete, "/files"),
                     (.Put, "/files/rename"), (.Post, "/folders"), (.Get, "/folders/download"), (.Delete, "/folders?folderPath=a"),
@@ -81,7 +81,7 @@ test "downloads: names, active content and ranges" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.jobs.Off, groot.Kit.Http.App } {
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 Store.put("x.svg", std.bytes.of_str("<svg onload=alert(1)/>"), "image/svg+xml")?
                 let svg = groot.testing.get("$BASE/files/download?filePath=x.svg", me)
@@ -113,7 +113,7 @@ test "a form with a mistake stores nothing" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.jobs.Off, groot.Kit.Http.App } {
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 assert refused(upload(me, [("folder", .None, "docs/")]), r#"{"file":["No file uploaded"]}"#)
                 assert refused(upload(me, [("file", .Some("sub/x.txt"), "x")]), r#"{"file.0":["Invalid file name"]}"#)
@@ -140,7 +140,7 @@ test "paths that escape are refused" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.jobs.Off, groot.Kit.Http.App } {
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 for path in ["../secret", "docs/../../etc/passwd", "/etc/passwd", "a%00b", "..%2Fsecret", "a%5Cb"] {
                     assert refused(groot.testing.get("$BASE/files/download?filePath=$path", me), r#"{"filePath":["Invalid file path"]}"#)
@@ -163,7 +163,7 @@ test "folders: create, delete, zip" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.jobs.Off, groot.Kit.Http.App } {
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 let made = json(.Post, "/folders", me, r#"{"folderPath":"archive/2025"}"#)
                 assert made.status == 200 && made.body == r#"{"success":true,"data":{"folderPath":"archive/2025/"}}"#
@@ -213,7 +213,7 @@ test "limits: uploads count against both" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { groot.Conf.Of(groot.config.Env.parse([("APP_ENV", "test")])?, move conf), sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.jobs.Off, groot.Kit.Http.App } {
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 let big = upload(me, [("file", .Some("big.txt"), "b".repeat(300))])
                 assert big.status == 413 && big.body == r#"{"success":false,"error":{"code":"PAYLOAD_TOO_LARGE","message":"Payload Too Large"}}"#

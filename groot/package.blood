@@ -15,5 +15,6 @@ Package {
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
         Dep { name: "xml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
     ]
 }

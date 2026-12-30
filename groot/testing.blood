@@ -86,5 +86,10 @@ priv layer Whole(router: view http.Router): http.App needs {
     fn handle(mut req: http.Request) -> http.Response { groot.server.answer(router, mut req) }
 }
 
-/// The kit's routes, with files in memory and no jobs. An app's tests provide its other layers beside it.
-pub layer Kit = { groot.Kit.Live, groot.jobs.Off, groot.storage.Store.Memory }
+/// What the kit needs, with files in memory and no jobs, MCP tools or network.
+pub layer Quiet = { groot.jobs.Off, groot.storage.Store.Memory, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None }
+
+/// The kit's routes over [[Quiet]]. To test your own MCP tools, provide `groot.testing.Quiet`,
+/// your tools, then `groot.Kit.Live`. To replace one of the layers in it, provide yours in an
+/// inner `provide`.
+pub layer Kit = { Quiet, groot.Kit.Live }

@@ -1,0 +1,53 @@
+namespace groot.mcp
+
+test "arguments are refused in Zod's words" {
+    for (schema, value, want) in [
+        (r#"{"type":"string"}"#, "5", "Invalid input: expected string, received number"),
+        (r#"{"type":"string"}"#, "null", "Invalid input: expected string, received null"),
+        (r#"{"type":"boolean"}"#, "1", "Invalid input: expected boolean, received number"),
+        (r#"{"type":"object"}"#, "[]", "Invalid input: expected object, received array"),
+        (r#"{"type":"array","items":{"type":"string"}}"#, "{}", "Invalid input: expected array, received object"),
+        (r#"{"type":"integer"}"#, "1.5", "Invalid input: expected int, received number"),
+        (r#"{"type":"integer"}"#, "1e999", "Invalid input: expected int, received number"),
+        (r#"{"type":"integer"}"#, "1e300", "Too big: expected int to be <=9007199254740991"),
+        (r#"{"type":"integer"}"#, r#""x""#, "Invalid input: expected number, received string"),
+        (r#"{"type":"integer","exclusiveMinimum":0}"#, "0", "Too small: expected number to be >0"),
+        (r#"{"type":"integer","exclusiveMinimum":0}"#, "-1.5", "Invalid input: expected int, received number"),
+        (r#"{"type":"string","minLength":1}"#, r#""""#, "Too small: expected string to have >=1 characters"),
+        (r#"{"type":"string","maxLength":3}"#, r#""abcd""#, "Too big: expected string to have <=3 characters"),
+        (r#"{"type":"string","maxLength":3}"#, r#""éàü""#, ""),
+        (r#"{"type":"string","maxLength":3}"#, r#""😀😀""#, "Too big: expected string to have <=3 characters"),
+        (r#"{"type":"string","minLength":5,"maxLength":1}"#, r#""abc""#, "Too small: expected string to have >=5 characters, Too big: expected string to have <=1 characters"),
+        (r#"{"type":"string","pattern":"^[a-z]+$"}"#, r#""abc""#, ""),
+        (r#"{"type":"string","pattern":"^[a-z]+$"}"#, r#""a1""#, "Invalid string: must match pattern /^[a-z]+$$/"),
+        (r#"{"type":"number","minimum":1}"#, "0", "Too small: expected number to be >=1"),
+        (r#"{"type":"number","maximum":3}"#, "4", "Too big: expected number to be <=3"),
+        (r#"{"type":"number","exclusiveMaximum":3}"#, "3", "Too big: expected number to be <3"),
+        (r#"{"type":"number","multipleOf":5}"#, "7", "Invalid number: must be a multiple of 5"),
+        (r#"{"type":"array","items":{"type":"number"},"minItems":1}"#, "[]", "Too small: expected array to have >=1 items"),
+        (r#"{"type":"array","items":{"type":"number"},"maxItems":1}"#, "[1,2]", "Too big: expected array to have <=1 items"),
+        (r#"{"type":"array","items":{"type":"string"},"minItems":3}"#, r#"[1,"a"]"#, "0: Invalid input: expected string, received number, Too small: expected array to have >=3 items"),
+        (r#"{"type":"string","enum":["a","b"]}"#, r#""c""#, r#"Invalid option: expected one of "a"|"b""#),
+        (r#"{"type":"string","enum":["a"]}"#, "5", r#"Invalid input: expected "a""#),
+        (r#"{"const":3}"#, "4", "Invalid input: expected 3"),
+        (r#"{"const":3}"#, "3.0", ""),
+        (r#"{"type":["string","null"]}"#, "5", "Invalid input: expected string, received number"),
+        (r#"{"type":["string","null"]}"#, "null", ""),
+        (r#"{"type":["string","number","boolean"]}"#, "[]", "Invalid input"),
+        (r#"{"anyOf":[{"type":"string"},{"type":"number"}]}"#, "true", "Invalid input"),
+        (r#"{"oneOf":[{"type":"integer"},{"type":"number"}]}"#, "1", "Invalid input"),
+        (r#"{"type":"object","properties":{"b":{"type":"string"},"a":{"type":"number"}},"required":["b","a"]}"#, "{}", "b: Invalid input: expected string, received undefined, a: Invalid input: expected number, received undefined"),
+        (r#"{"type":"object","properties":{"v":{"type":"string","enum":["a","b"]}},"required":["v"]}"#, "{}", r#"v: Invalid option: expected one of "a"|"b""#),
+        (r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#, r#"{"a":"x","b":1}"#, r#"Unrecognized key: "b""#),
+        (r#"{"type":"object","properties":{"a":{"type":"string"},"c":{"type":"number"}},"required":["a","c"],"additionalProperties":false}"#, r#"{"z":1,"a":5,"b":2}"#,
+            r#"a: Invalid input: expected string, received number, c: Invalid input: expected number, received undefined, Unrecognized keys: "z", "b""#),
+        (r#"{"type":"object","additionalProperties":{"type":"number"}}"#, r#"{"z":1,"b":"2"}"#, "b: Invalid input: expected number, received string"),
+        (r#"{"type":"object","properties":{"x":{"type":"array","items":{"type":"object","properties":{"y":{"type":"number"}},"required":["y"]}}},"required":["x"]}"#, r#"{"x":[{"y":"s"}]}"#,
+            "x.0.y: Invalid input: expected number, received string"),
+        (r#"{"type":"object","properties":{"a":{"type":"string"}}}"#, "{}", ""),
+    ] {
+        let s = parse_json(schema).get()?
+        let got = join_issues(validate(parse_json(value).get()?, s))
+        assert got == want
+    }
+}

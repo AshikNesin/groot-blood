@@ -1,0 +1,317 @@
+/// Decides how a posted body is served: which protocol revision it speaks, and whether its
+/// headers and body agree. The rules and their messages are those of the MCP TypeScript SDK's
+/// server, which groot runs.
+namespace groot.mcp
+
+/// The current revision: no session and no `initialize`, and every request names its version in
+/// `params._meta`.
+pub const PROTOCOL: str = "2026-07-28"
+
+/// The revisions before it, newest first.
+priv const LEGACY: [str; 5] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+
+// Keys of `_meta`.
+priv const META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const META_CLIENT: str = "io.modelcontextprotocol/clientInfo"
+priv const META_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+priv const META_LOG_LEVEL: str = "io.modelcontextprotocol/logLevel"
+priv const META_SERVER: str = "io.modelcontextprotocol/serverInfo"
+priv const META_SUBSCRIPTION: str = "io.modelcontextprotocol/subscriptionId"
+priv const META_TASK: str = "io.modelcontextprotocol/related-task"
+
+// JSON-RPC error codes.
+priv const PARSE_ERROR: i64 = -32700
+priv const INVALID_REQUEST: i64 = -32600
+priv const METHOD_NOT_FOUND: i64 = -32601
+priv const INVALID_PARAMS: i64 = -32602
+priv const INTERNAL_ERROR: i64 = -32603
+priv const SERVER_ERROR: i64 = -32000
+priv const HEADER_MISMATCH: i64 = -32020
+priv const UNSUPPORTED_VERSION: i64 = -32022
+
+/// A JSON-RPC error.
+priv struct RpcError { code: i64, message: str, data: Option<std.json.Value> = .None }
+
+/// One request or notification. `id` is `None` for a notification, and `params` is null when
+/// there are none.
+priv struct Message { id: Option<std.json.Value>, method: str, params: std.json.Value }
+
+/// What the headers say about the body.
+priv struct Headers { version: Option<str>, method: Option<str>, name: Option<str> }
+
+@derive(Copy, Eq, Show)
+priv enum LegacyKind { Initialize, Request, Notification, Batch, Response }
+
+priv enum Route {
+    /// `revision` may be one this server doesn't speak.
+    Modern { message: Message, revision: str },
+    /// `version` is the one the request named.
+    Legacy { kind: LegacyKind, version: Option<str> },
+    Refused(RpcError),
+}
+
+priv fn refused(code: i64, message: str) -> Route { .Refused(RpcError { code, message: message.clone() }) }
+
+priv fn mismatch(header: str, body: str) -> RpcError {
+    RpcError {
+        code: HEADER_MISMATCH,
+        message: "Bad Request: the request headers and body disagree: $body",
+        data: .Some(object([("mismatch", object([("header", text(header)), ("body", text(body))]))])),
+    }
+}
+
+// Shapes of JSON-RPC messages. Unknown members are refused.
+
+priv fn only(v: std.json.Value, allowed: Vec<str>) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    for i in 0..keys.len() { if !allowed.contains(keys.get(i)) { return false } }
+    str_at(v, "jsonrpc") == .Some("2.0")
+}
+
+priv fn is_integer(v: Option<view std.json.Value>) -> bool {
+    let .Some(.Number { value }) = v else { return false }
+    match number(value.text) { .Some(f) => std.f64.fract(f) == 0.0, .None => false }
+}
+
+/// A request's id is a string or an integer.
+priv fn is_id(v: Option<view std.json.Value>) -> bool { v is .Some(.Str { .. }) || is_integer(v) }
+
+priv fn params_ok(v: std.json.Value) -> bool {
+    let .Some(params) = v.get_view("params") else { return true }
+    if !params.is_object() { return false }
+    let .Some(meta) = params.get_view("_meta") else { return true }
+    if !meta.is_object() { return false }
+    if has(meta, "progressToken") && !is_id(meta.get_view("progressToken")) { return false }
+    match meta.get_view(META_TASK) { .Some(task) => str_at(task, "taskId") is .Some(_), .None => true }
+}
+
+priv fn is_request(v: std.json.Value) -> bool {
+    only(v, ["jsonrpc", "id", "method", "params"]) && is_id(v.get_view("id")) && str_at(v, "method") is .Some(_) && params_ok(v)
+}
+
+priv fn is_notification(v: std.json.Value) -> bool {
+    only(v, ["jsonrpc", "method", "params"]) && str_at(v, "method") is .Some(_) && params_ok(v)
+}
+
+/// The answer to a request, which a server that asks nothing has no use for.
+priv fn is_response(v: std.json.Value) -> bool {
+    if only(v, ["jsonrpc", "id", "result"]) && is_id(v.get_view("id")) {
+        let .Some(result) = v.get_view("result") else { return false }
+        return result.is_object() && (match result.get_view("_meta") { .Some(m) => m.is_object(), .None => true })
+    }
+    if !only(v, ["jsonrpc", "id", "error"]) || (has(v, "id") && !is_id(v.get_view("id"))) { return false }
+    let .Some(e) = v.get_view("error") else { return false }
+    is_integer(e.get_view("code")) && str_at(e, "message") is .Some(_)
+}
+
+priv fn message_of(v: std.json.Value) -> Message {
+    let id: Option<std.json.Value> = try { .Some(v.get("id")?) } catch { NotFound {} => .None }
+    Message { id, method: str_at(v, "method") ?? "", params: v.get("params") ?? .Null }
+}
+
+/// The id to repeat in an answer about a body that may not be a valid request.
+priv fn echo_id(body: std.json.Value) -> std.json.Value {
+    if str_at(body, "method") is .None { return .Null }
+    let id = body.get("id") ?? .Null
+    if id.is_str() || id.is_number() { id } else { .Null }
+}
+
+priv fn meta_of(params: std.json.Value) -> std.json.Value {
+    let m = params.get("_meta") ?? .Null
+    if m.is_object() { m } else { .Null }
+}
+
+/// Whether the version is the current one or later. Versions are dates.
+priv fn is_modern(version: str) -> bool { std.Ord.cmp(version.clone(), PROTOCOL.clone()) != .Less }
+
+/// What is wrong with a request's `_meta`: the key and the problem, missing keys first.
+priv fn envelope_problems(meta: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for key in [META_VERSION, META_CAPABILITIES] { if !has(meta, key) { out.push((key.clone(), "missing")) } }
+    must_be("string", meta, META_VERSION, "", mut out)
+    if must_be("object", meta, META_CLIENT, "", mut out) {
+        let client = meta.get(META_CLIENT) ?? .Null
+        for (name, kind, required) in [
+            ("name", "string", true), ("title", "string", false), ("icons", "array", false),
+            ("version", "string", true), ("websiteUrl", "string", false), ("description", "string", false),
+        ] {
+            if required && !has(client, name) { out.push(("$META_CLIENT.$name", "Invalid input: expected string, received undefined")) }
+            let _ = must_be(kind, client, name, "$META_CLIENT.", mut out)
+        }
+    }
+    if must_be("object", meta, META_CAPABILITIES, "", mut out) {
+        let capabilities = meta.get(META_CAPABILITIES) ?? .Null
+        for name in ["experimental", "sampling", "elicitation", "roots", "extensions"] {
+            let _ = must_be("object", capabilities, name, "$META_CAPABILITIES.", mut out)
+        }
+    }
+    if has(meta, META_LOG_LEVEL) {
+        let levels: Vec<str> = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
+        if !levels.contains(str_at(meta, META_LOG_LEVEL) ?? "") {
+            out.push((META_LOG_LEVEL.clone(), "Invalid option: expected one of ${std.text.join(levels.map { l => std.json.encode(l) }, "|")}"))
+        }
+    }
+    out
+}
+
+/// Notes a value of the wrong type under `key`. `true` when it is there and right.
+priv fn must_be(kind: str, v: std.json.Value, key: str, prefix: str, mut out: Vec<(str, str)>) -> bool {
+    let here = v.get_view(key)
+    if here is .None { return false }
+    if type_name(here) == kind { return true }
+    out.push(("$prefix$key", "Invalid input: expected $kind, received ${type_name(here)}"))
+    false
+}
+
+priv fn bad_envelope(key: str, problem: str) -> Route {
+    .Refused(RpcError {
+        code: INVALID_PARAMS,
+        message: "Invalid _meta envelope for protocol revision $PROTOCOL: $key: $problem",
+        data: .Some(object([("envelope", object([("key", text(key)), ("problem", text(problem))]))])),
+    })
+}
+
+/// How a posted body is served.
+priv fn classify(body: std.json.Value, h: Headers) -> Route {
+    if body is .List { items } { return classify_batch(items) }
+    if is_response(body) { return .Legacy { kind: .Response, version: .None } }
+    if is_request(body) { return classify_request(message_of(body), h) }
+    if is_notification(body) { return classify_notification(message_of(body), h) }
+    refused(INVALID_REQUEST, "Bad Request: the request body is not a valid JSON-RPC message")
+}
+
+priv fn classify_batch(items: buf<std.json.Value>) -> Route {
+    if items.len() == 0 { return refused(INVALID_REQUEST, "Bad Request: empty JSON-RPC batch") }
+    for i in 0..items.len() {
+        let one = items.get(i)
+        if has(meta_of(one.get("params") ?? .Null), META_VERSION) {
+            return refused(INVALID_REQUEST, "Bad Request: JSON-RPC batches may not contain requests for protocol revision $PROTOCOL or later")
+        }
+        if !is_request(one) && !is_notification(one) && !is_response(one) {
+            return refused(INVALID_REQUEST, "Bad Request: JSON-RPC batch contains an invalid message")
+        }
+    }
+    .Legacy { kind: .Batch, version: .None }
+}
+
+priv fn classify_request(m: Message, h: Headers) -> Route {
+    let meta = meta_of(m.params)
+    let problems = envelope_problems(meta)
+    let claimed = str_at(meta, META_VERSION)
+    let header = h.version ?? ""
+    if m.method == "initialize" && !(problems.is_empty() && is_modern(claimed ?? "")) {
+        if is_modern(header) {
+            return .Refused(mismatch(header, "an initialize request (legacy handshake) was sent with a modern MCP-Protocol-Version header"))
+        }
+        return .Legacy { kind: .Initialize, version: str_at(m.params, "protocolVersion") }
+    }
+    if has(meta, META_VERSION) {
+        if !problems.is_empty() { return bad_envelope(problems[0].0, problems[0].1) }
+        let revision = claimed ?? ""
+        if h.version is .Some(v) {
+            if v != revision { return .Refused(mismatch(v, "the body envelope names protocol version $revision but the MCP-Protocol-Version header names $v")) }
+        }
+        if h.method is .Some(name) {
+            if name != m.method { return .Refused(mismatch(name, "the body names method ${m.method} but the Mcp-Method header names $name")) }
+        }
+        return .Modern { message: m.clone(), revision }
+    }
+    if is_modern(header) {
+        let missing: Vec<str> = []
+        if has(m.params, "_meta") {
+            for p in problems { if p.1 == "missing" { missing.push(p.0.clone()) } }
+        } else { missing.push("_meta") }
+        return .Refused(RpcError {
+            code: INVALID_PARAMS,
+            message: "Invalid params: the MCP-Protocol-Version header names protocol revision $header, but the request is missing the required per-request envelope key(s): ${std.text.join(missing, ", ")}",
+            data: .Some(object([("envelope", object([("missing", array(missing.map { k => text(k) }))]))])),
+        })
+    }
+    .Legacy { kind: .Request, version: h.version.clone() }
+}
+
+priv fn classify_notification(m: Message, h: Headers) -> Route {
+    let meta = meta_of(m.params)
+    let header = h.version ?? ""
+    let revision = header.clone()
+    if has(meta, META_VERSION) {
+        let .Some(claimed) = str_at(meta, META_VERSION) else {
+            return bad_envelope(META_VERSION, "Invalid input: expected string, received ${type_name(meta.get_view(META_VERSION))}")
+        }
+        if h.version is .Some(v) {
+            if v != claimed { return .Refused(mismatch(v, "the notification envelope names protocol version $claimed but the MCP-Protocol-Version header names $v")) }
+        }
+        revision = claimed
+    } else if !is_modern(header) { return .Legacy { kind: .Notification, version: h.version.clone() } }
+    if is_modern(revision) && h.method is .Some(name) {
+        if name != m.method { return .Refused(mismatch(name, "the notification body names method ${m.method} but the Mcp-Method header names $name")) }
+    }
+    .Modern { message: m.clone(), revision }
+}
+
+/// The field of `params` the `Mcp-Name` header repeats.
+priv fn name_field(method: str) -> Option<str> {
+    match method {
+        "tools/call" | "prompts/get" => .Some("name"),
+        "resources/read" => .Some("uri"),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => .Some("taskId"),
+        _ => .None,
+    }
+}
+
+/// Checks the headers every current request must carry. `None` when they are fine.
+priv fn header_problem(m: Message, revision: str, h: Headers) -> Option<RpcError> {
+    if m.id is .None { return .None }
+    if h.version is .None {
+        return .Some(mismatch("(missing)", "the body envelope names protocol version $revision but the required MCP-Protocol-Version header is absent"))
+    }
+    if h.method is .None { return .Some(mismatch("(missing)", "the body names method ${m.method} but the required Mcp-Method header is absent")) }
+    let field = name_field(m.method)?
+    let named = str_at(m.params, field)
+    let .Some(header) = h.name.clone() else {
+        let name = named?
+        return .Some(mismatch("(missing)", "the body carries params.$field=\"$name\" but the required Mcp-Name header is absent"))
+    }
+    let .Some(decoded) = decode_name(header) else { return .Some(mismatch(header, "the Mcp-Name header carries an invalid Base64 sentinel value")) }
+    let name = named?
+    if decoded == name { return .None }
+    .Some(mismatch(header, "the body carries params.$field=\"$name\" but the Mcp-Name header names \"$decoded\""))
+}
+
+/// A name that doesn't fit in a header is sent as `=?base64?..?=`.
+priv fn decode_name(header: str) -> Option<str> {
+    if !header.starts_with("=?base64?") || !header.ends_with("?=") || header.len() < 11 { return .Some(header.clone()) }
+    let coded = header[9..header.len() - 2]
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(coded), .Standard) catch { _ => return .None }
+    let decoded = std.bytes.to_str(bytes) catch { _ => return .None }
+    .Some(decoded)
+}
+
+/// How an endpoint without `legacy_clients` refuses the older revisions. `None`: a
+/// notification, which gets a 202.
+priv fn legacy_refusal(kind: LegacyKind, version: Option<str>) -> Option<RpcError> {
+    match kind {
+        .Batch => .Some(RpcError { code: INVALID_REQUEST, message: "Bad Request: JSON-RPC batches are not supported by this endpoint" }),
+        .Response => .Some(RpcError { code: INVALID_REQUEST, message: "Bad Request: JSON-RPC responses cannot be posted to this endpoint" }),
+        .Notification => .None,
+        .Initialize | .Request => {
+            let supported = array([text(PROTOCOL)])
+            match version {
+                .Some(v) => .Some(unsupported(v)),
+                .None => .Some(RpcError {
+                    code: UNSUPPORTED_VERSION,
+                    message: "Unsupported protocol version: the request did not name a protocol version",
+                    data: .Some(object([("supported", supported)])),
+                }),
+            }
+        },
+    }
+}
+
+priv fn unsupported(version: str) -> RpcError {
+    RpcError {
+        code: UNSUPPORTED_VERSION,
+        message: "Unsupported protocol version: $version",
+        data: .Some(object([("supported", array([text(PROTOCOL)])), ("requested", text(version))])),
+    }
+}

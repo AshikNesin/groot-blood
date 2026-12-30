@@ -1,0 +1,199 @@
+/// The MCP endpoint over HTTP: who may call it, which revision a body speaks, and the shape of
+/// the answer.
+///
+/// A current client gets one JSON answer per request. One that speaks the 2025 revisions gets
+/// server-sent events, and no session either way.
+namespace groot.mcp
+
+/// The largest body the endpoint reads.
+pub const MAX_BODY: u64 = 4_194_304
+priv const MAX_BATCH: u64 = 100
+
+/// Answers a request to the endpoint.
+priv fn serve(req: http.Request) -> http.Response needs {
+    Tools, groot.Streams, groot.Conf, sql.Db, std.sys.Clock, std.Log,
+} {
+    if req.method() is .Options { return empty(204) }
+    if !origin_allowed(header_of(req, "Origin") ?? "") { return oauth_json(403, "forbidden", "Origin not allowed") }
+    let caller = signed_in(req) catch { http.Answered { answer: refusal } => return refusal }
+    if !(req.method() is .Post) { return refuse(405, SERVER_ERROR, "Method not allowed.").with_header("Allow", "POST") }
+    if !is_json(header_of(req, "Content-Type") ?? "") { return refuse(415, SERVER_ERROR, "Unsupported Media Type: Content-Type must be application/json") }
+    let bytes = req.body_bytes()
+    if bytes.len() > MAX_BODY { return too_large() }
+    let legacy = groot.Conf.config().mcp.legacy_clients
+    let .Some(body) = body_of(bytes) else {
+        if !legacy { return refuse(400, PARSE_ERROR, "Parse error: the request body is not valid JSON") }
+        return if accepts_both(req) { refuse(400, PARSE_ERROR, "Parse error: Invalid JSON") } else { not_acceptable() }
+    }
+    let h = Headers { version: header_of(req, "MCP-Protocol-Version"), method: header_of(req, "Mcp-Method"), name: header_of(req, "Mcp-Name") }
+    match classify(body, h) {
+        .Refused(e) => rpc_refusal(400, e, echo_id(body)),
+        .Modern { message, revision } => serve_modern(message, revision, h, caller),
+        .Legacy { kind, version } => if legacy { serve_legacy(req, body, h, caller) } else {
+            match legacy_refusal(kind, version) { .Some(e) => rpc_refusal(400, e, echo_id(body)), .None => empty(202) }
+        },
+    }
+}
+
+/// The body as JSON, without a byte order mark. Bytes that aren't UTF-8 read as `�`.
+priv fn body_of(bytes: [u8]) -> Option<std.json.Value> {
+    let whole = utf8(bytes)
+    parse_json(std.text.strip_prefix(whole, "\u{feff}") ?? whole)
+}
+
+priv fn header_of(req: http.Request, name: str) -> Option<str> { req.header(name) }
+
+priv fn is_json(content_type: str) -> bool {
+    let end = std.text.find(content_type, ";") ?? content_type.len()
+    let rest = content_type[end..content_type.len()].clone()
+    std.text.eq_ignore_ascii_case(std.text.trim(content_type[0..end]), "application/json") && (!rest.contains(",") || rest.contains("\""))
+}
+
+priv fn accepts_both(req: http.Request) -> bool {
+    let a = header_of(req, "Accept") ?? ""
+    a.contains("application/json") && a.contains("text/event-stream")
+}
+
+priv fn rpc_refusal(status: u16, e: RpcError, id: std.json.Value) -> http.Response {
+    json_answer(status, object([("jsonrpc", text("2.0")), ("error", error_json(e)), ("id", id.clone())]))
+}
+
+priv fn refuse(status: u16, code: i64, message: str) -> http.Response {
+    rpc_refusal(status, RpcError { code, message: message.clone() }, .Null)
+}
+
+priv fn not_acceptable() -> http.Response {
+    refuse(406, SERVER_ERROR, "Not Acceptable: Client must accept both application/json and text/event-stream")
+}
+
+priv fn too_large() -> http.Response { refuse(413, SERVER_ERROR, "Payload Too Large: Request body must not exceed $MAX_BODY bytes") }
+
+priv fn json_answer(status: u16, v: std.json.Value) -> http.Response {
+    http.Response { status, content_type: "application/json", headers: "", body: .Text(v.encode()) }
+}
+
+priv fn empty(status: u16) -> http.Response { http.Response { status, content_type: "", headers: "", body: .Empty } }
+
+/// An answer of server-sent events that is already complete.
+priv fn events(messages: Vec<std.json.Value>) -> http.Response {
+    let out = ""
+    for m in messages { out.push(groot.sse_message(m.encode())) }
+    groot.sse_headers(http.Response { status: 200, content_type: "", headers: "", body: .Text(out) })
+}
+
+// Who may call.
+
+/// A browser says which site a request comes from: ours, or one the settings name.
+priv fn origin_allowed(origin: str) -> bool needs { groot.Conf } {
+    origin.is_empty() || origin == issuer() || groot.Conf.env().cors_origins.contains(origin) || groot.Conf.config().mcp.allowed_origins.contains(origin)
+}
+
+priv fn oauth_json(status: u16, code: str, description: str) -> http.Response {
+    json_answer(status, object([("error", text(code)), ("error_description", text(description))])).with_header("Cache-Control", "no-store")
+}
+
+/// A refusal that tells the client where to sign in (RFC 9728). No `code`: it sent no token.
+priv fn challenge(status: u16, code: str, description: str) -> http.Answered needs { groot.Conf } {
+    let how = "Bearer resource_metadata=\"${resource_metadata_url()}\", scope=\"$SCOPE\""
+    if code.is_empty() {
+        return http.Answered { answer: oauth_json(status, "invalid_request", description).with_header("WWW-Authenticate", how) }
+    }
+    http.Answered { answer: oauth_json(status, code, description).with_header("WWW-Authenticate", "$how, error=\"$code\", error_description=\"$description\"") }
+}
+
+/// Who the bearer token, an API key or an access token, signs in.
+priv fn signed_in(req: http.Request) -> Caller needs { groot.Conf, sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    let token = credentials(header_of(req, "Authorization") ?? "", "Bearer ") ?? fail challenge(401, "", "Authorization required")
+    if token.starts_with(API_KEY) { return key_caller(token)? ?? fail challenge(401, "invalid_token", "The API key is invalid, deleted or expired") }
+    let (caller, resource) = token_caller(token)? ?? fail challenge(401, "invalid_token", "The access token is invalid or expired")
+    if !same_resource(resource, resource_url()) { fail challenge(401, "invalid_token", "The access token was issued for another resource") }
+    if !caller.scopes.contains(SCOPE) { fail challenge(403, "insufficient_scope", "The $SCOPE scope is required") }
+    caller
+}
+
+// The current revision.
+
+priv fn serve_modern(m: Message, revision: str, h: Headers, caller: Caller) -> http.Response needs {
+    Tools, groot.Streams, groot.Conf, std.Log,
+} {
+    let id = m.id ?? .Null
+    if revision != PROTOCOL { return rpc_refusal(400, unsupported(revision), id) }
+    if header_problem(m, revision, h) is .Some(e) { return rpc_refusal(400, e, id) }
+    if m.id is .None { return empty(202) }
+    if m.method == "subscriptions/listen" { return listen(m.params, id) }
+    let notes: Vec<std.json.Value> = []
+    let a = answer(m, caller, true, mut notes)
+    if notes.is_empty() { return json_answer(if handles(m.method, true) { 200 } else { 404 }, wire(a, id)) }
+    notes.push(wire(a, id))
+    events(notes)
+}
+
+// `subscriptions/listen`: a stream that says when the list of tools changes.
+
+priv const TOPIC: str = "mcp:"
+
+priv fn listen(params: std.json.Value, id: std.json.Value) -> http.Response needs { groot.Streams, groot.Conf } {
+    let filter = params.get("notifications") ?? .Null
+    if !filter_ok(filter) {
+        let e = RpcError { code: INVALID_PARAMS, message: "Invalid params: 'notifications' is required and must be a valid SubscriptionFilter" }
+        return rpc_refusal(200, e, id)
+    }
+    // The one kind of change this server has. The answer names what it will send.
+    let wanted = filter.get_view("toolsListChanged") is .Some(.Bool { value: true })
+    let honored = if wanted { object([("toolsListChanged", yes())]) } else { object([]) }
+    let first = about(id, "notifications/subscriptions/acknowledged", object([("notifications", honored)]))
+    let last = object([("jsonrpc", text("2.0")), ("id", id.clone()), ("result", object([
+        ("resultType", text("complete")), ("_meta", object([(META_SUBSCRIPTION, id.clone()), (META_SERVER, server_info())])),
+    ]))])
+    if !wanted { return events([first, last]) }
+    groot.Streams.open("$TOPIC${id.encode()}", groot.sse_message(first.encode()), groot.sse_message(last.encode())) ??
+        rpc_refusal(200, RpcError { code: INTERNAL_ERROR, message: "Subscription limit reached" }, id)
+}
+
+/// A notification for subscription `id`.
+priv fn about(id: std.json.Value, method: str, params: std.json.Value) -> std.json.Value {
+    object([("jsonrpc", text("2.0")), ("method", text(method)), ("params", with_key(params, "_meta", object([(META_SUBSCRIPTION, id.clone())])))])
+}
+
+priv fn filter_ok(filter: std.json.Value) -> bool {
+    if !filter.is_object() { return false }
+    for key in ["toolsListChanged", "promptsListChanged", "resourcesListChanged"] {
+        if has(filter, key) && type_name(filter.get_view(key)) != "boolean" { return false }
+    }
+    !has(filter, "resourceSubscriptions") || strings(filter, "resourceSubscriptions") is .Some(_)
+}
+
+/// Tells the clients that listen that [[Tools.list]] now answers differently.
+pub fn tools_changed() needs { groot.Streams } {
+    for topic in groot.Streams.topics() {
+        let .Some(id) = parse_json(std.text.strip_prefix(topic, TOPIC) ?? continue) else { continue }
+        groot.Streams.send(topic, groot.sse_message(about(id, "notifications/tools/list_changed", object([])).encode()))
+    }
+}
+
+// The 2025 revisions.
+
+priv fn serve_legacy(req: http.Request, body: std.json.Value, h: Headers, caller: Caller) -> http.Response needs { Tools, groot.Conf, std.Log } {
+    if !accepts_both(req) { return not_acceptable() }
+    let all: Vec<std.json.Value> = []
+    if body is .List { items } { for i in 0..items.len() { all.push(items.get(i).clone()) } } else { all.push(body.clone()) }
+    if all.len() > MAX_BATCH { return refuse(400, INVALID_REQUEST, "Invalid Request: Batch must not exceed $MAX_BATCH messages") }
+    let starts = all.any { m => str_at(m, "method") == .Some("initialize") && initialize_problems(m.get("params") ?? .Null).is_empty() }
+    if starts && all.len() > 1 { return refuse(400, INVALID_REQUEST, "Invalid Request: Only one initialization request is allowed") }
+    if !starts && h.version is .Some(v) {
+        if !is_legacy(v) { return refuse(400, SERVER_ERROR, "Bad Request: Unsupported protocol version: $v (supported versions: ${std.text.join(LEGACY.to_vec(), ", ")})") }
+    }
+    let requests: Vec<Message> = []
+    for m in all { if is_request(m) { requests.push(message_of(m)) } }
+    if requests.is_empty() { return empty(202) }
+    // Methods the server doesn't have are answered before the others.
+    let out: Vec<std.json.Value> = []
+    for known in [false, true] {
+        for m in requests {
+            if handles(m.method, false) != known { continue }
+            let a = answer(m, caller, false, mut out)
+            out.push(wire(a, m.id ?? .Null))
+        }
+    }
+    events(out)
+}

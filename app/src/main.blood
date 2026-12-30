@@ -22,12 +22,17 @@ pub fn main() -> u8 fails { sql.Error, std.sys.IoError, http.RouteConflict, http
             std.Log.Null, log.Stderr(log.Stderr.Config { format, min_level: level }),
             http.DnsLookup, http.Client.Reactor(outbound),
             sql.sqlite.Open(path, readers: 4),
-            groot.ratelimit.Limiter.Memory, groot.storage.Store.At(move files),
+            groot.ratelimit.Limiter.Memory, groot.storage.Store.At(move files), groot.Streams.Memory,
         } {
             // Wait for the disk on every commit, so a power cut can't undo an answered write.
             sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
             let _ = groot.db.migrate(app.migrations.ALL())?
-            provide { groot.Kit.Live, Root.Live, Root.Http.App, app.todos.Jobs, groot.jobs.Wake.Live, groot.jobs.Runner } { groot.server.run()? }
+            provide {
+                // The tools MCP clients can use and the jobs, one layer per feature.
+                groot.mcp.Tools.None, app.todos.Tools, app.todos.Jobs,
+                groot.mcp.Documents.Live, groot.jobs.Wake.Live,
+                groot.Kit.Live, Root.Live, Root.Http.App, groot.jobs.Runner,
+            } { groot.server.run()? }
         }
         0
     }

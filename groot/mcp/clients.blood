@@ -1,0 +1,343 @@
+/// OAuth clients. A client is either registered (RFC 7591, a row in `oauth_clients`) or names
+/// itself with the HTTPS address of a JSON document about it (a client ID metadata document).
+namespace groot.mcp
+
+/// An OAuth error: `{"error": code, "error_description": description}`.
+@derive(Eq, Show)
+pub struct OAuthError { pub code: str, pub description: str, pub status: u16 = 400 }
+
+priv fn oauth_error(code: str, description: str) -> OAuthError { OAuthError { code: code.clone(), description: description.clone() } }
+
+/// A client that didn't prove who it is.
+priv fn bad_client(description: str) -> OAuthError { OAuthError { code: "invalid_client", description: description.clone(), status: 401 } }
+
+@derive(Copy, std.Json, Eq, Show)
+@std.Json(rename_all: "kebab-case")
+priv enum Kind {
+    /// Its id is an address its publisher controls.
+    MetadataDocument,
+    /// It named itself: nobody checked the name.
+    Registered,
+}
+
+priv struct Client {
+    id: str,
+    name: str,
+    redirect_uris: Vec<str>,
+    /// `none`, `client_secret_basic` or `client_secret_post`.
+    auth_method: str = "none",
+    secret_hash: Option<str> = .None,
+    client_uri: Option<str> = .None,
+    logo_uri: Option<str> = .None,
+    kind: Kind,
+}
+
+priv fn is_loopback(host: str) -> bool { host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1" }
+
+/// Why `uri` can't be a redirect address. It has to be HTTPS, HTTP on this computer, or an
+/// app's own scheme such as `cursor://`.
+priv fn redirect_problem(uri: str) -> Option<str> {
+    let url = std.url.parse(uri) catch { _ => return .Some("$uri is not an absolute URI") }
+    if (url.fragment ?? "") != "" { return .Some("$uri has a fragment") }
+    let forbidden: Vec<str> = ["javascript", "data", "file", "vbscript", "blob", "about"]
+    if forbidden.contains(url.scheme) { return .Some("$uri uses a forbidden scheme") }
+    if url.scheme == "http" && !is_loopback(url.host) { return .Some("$uri must use HTTPS (plain HTTP is allowed only for localhost)") }
+    .None
+}
+
+/// Whether `asked` is one of `registered`. On this computer the port may differ: a native app
+/// takes a free one each time (RFC 8252, 7.3).
+priv fn redirect_matches(registered: Vec<str>, asked: str) -> bool {
+    if registered.contains(asked) { return true }
+    let want = std.url.parse(asked) catch { _ => return false }
+    if want.scheme != "http" || !is_loopback(want.host) { return false }
+    for r in registered {
+        let have = std.url.parse(r) catch { _ => continue }
+        if have.scheme == "http" && have.host == want.host && have.path == want.path && have.query == want.query && have.userinfo == want.userinfo { return true }
+    }
+    false
+}
+
+/// `text` when it is an HTTPS address, for a link or an image on the consent page.
+priv fn https_url(text: Option<str>) -> Option<str> {
+    let url = std.url.parse(text?) catch { _ => return .None }
+    if url.scheme == "https" { .Some(url.text.clone()) } else { .None }
+}
+
+priv fn characters(text: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) { if b < 128 || b >= 192 { n += 1 } }
+    n
+}
+
+// Dynamic registration.
+
+/// What a client asks to be registered as, with the defaults of RFC 7591.
+priv struct Registration {
+    redirect_uris: Vec<str>,
+    name: str,
+    auth_method: str,
+    grant_types: Vec<str>,
+    response_types: Vec<str>,
+    client_uri: Option<str>,
+    logo_uri: Option<str>,
+    scope: Option<str>,
+    application_type: Option<str>,
+}
+
+priv fn bad_field(field: str, message: str) -> OAuthError { oauth_error("invalid_client_metadata", "$field: $message") }
+
+priv fn text_field(body: std.json.Value, field: str) -> Option<str> fails { OAuthError } {
+    if !has(body, field) { return .None }
+    .Some(str_at(body, field) ?? fail bad_field(field, "Invalid input: expected string"))
+}
+
+priv fn list_field(body: std.json.Value, field: str) -> Option<Vec<str>> fails { OAuthError } {
+    if !has(body, field) { return .None }
+    .Some(strings(body, field) ?? fail bad_field(field, "Invalid input: expected array"))
+}
+
+/// The list of strings under `key`.
+priv fn strings(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(.List { items }) = v.get_view(key) else { return .None }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Str { value } = items.get(i) else { return .None }
+        out.push(value.clone())
+    }
+    .Some(out)
+}
+
+priv fn registration(body: std.json.Value) -> Registration fails { OAuthError } {
+    if !body.is_object() { fail bad_field("body", "Invalid input: expected object") }
+    let redirect_uris = list_field(body, "redirect_uris")? ?? fail bad_field("redirect_uris", "Invalid input: expected array, received undefined")
+    if redirect_uris.is_empty() { fail bad_field("redirect_uris", "redirect_uris is required") }
+    let name = "Unnamed MCP client"
+    if text_field(body, "client_name")? is .Some(given) {
+        name = std.text.trim(given).clone()
+        if name.is_empty() { fail bad_field("client_name", "Too small: expected string to have >=1 characters") }
+        if characters(name) > 200 { fail bad_field("client_name", "Too big: expected string to have <=200 characters") }
+    }
+    let client_uri = text_field(body, "client_uri")?
+    let logo_uri = text_field(body, "logo_uri")?
+    let auth_method = text_field(body, "token_endpoint_auth_method")? ?? "client_secret_basic"
+    let methods: Vec<str> = ["none", "client_secret_basic", "client_secret_post"]
+    if !methods.contains(auth_method) {
+        fail bad_field("token_endpoint_auth_method", r#"Invalid option: expected one of "none"|"client_secret_basic"|"client_secret_post""#)
+    }
+    let grant_types = list_field(body, "grant_types")? ?? ["authorization_code"].to_vec()
+    let response_types = list_field(body, "response_types")? ?? ["code"].to_vec()
+    let scope = text_field(body, "scope")?
+    let application_type = text_field(body, "application_type")?
+    if application_type is .Some(t) {
+        if t != "web" && t != "native" { fail bad_field("application_type", r#"Invalid option: expected one of "web"|"native""#) }
+    }
+    let _ = text_field(body, "software_id")?
+    let _ = text_field(body, "software_version")?
+    for uri in redirect_uris { if redirect_problem(uri) is .Some(p) { fail oauth_error("invalid_redirect_uri", p) } }
+    for g in grant_types {
+        if g != "authorization_code" && g != "refresh_token" { fail oauth_error("invalid_client_metadata", "grant_type $g is not supported") }
+    }
+    if (response_types.any { t => t != "code" }) { fail oauth_error("invalid_client_metadata", "Only the code response type is supported") }
+    Registration { redirect_uris, name, auth_method, grant_types, response_types, client_uri: https_url(client_uri), logo_uri: https_url(logo_uri), scope, application_type }
+}
+
+/// Registers a client. The answer has its secret, which can't be read again, unless it is a
+/// public client.
+priv fn register(body: str) -> std.json.Value needs { sql.Db, std.sys.Random, std.sys.Clock, std.Log } fails { OAuthError, http.Answered } {
+    let r = registration(parse_json(body) ?? .Null)?
+    let id = groot.auth.random_token(16)?
+    let secret: Option<str> = if r.auth_method == "none" { .None } else { .Some(new_secret(CLIENT_SECRET)?) }
+    let hash = secret.clone().map { move s => groot.auth.digest(s) }
+    let now = groot.time.now_ms()
+    let _ = sql"INSERT INTO oauth_clients
+        (id, name, redirect_uris, token_endpoint_auth_method, secret_hash, client_uri, logo_uri, created_at, updated_at)
+        VALUES ($id, ${r.name}, ${std.json.encode(r.redirect_uris)}, ${r.auth_method}, $hash, ${r.client_uri}, ${r.logo_uri}, $now, $now)"
+        .exec() catch { e => fail groot.api.db(e) }
+    let o = std.json.object()
+    o.push("client_id", text(id))
+    o.push("client_id_issued_at", int(now / 1000))
+    o.push("client_name", text(r.name))
+    o.push("redirect_uris", to_value(r.redirect_uris))
+    o.push("token_endpoint_auth_method", text(r.auth_method))
+    o.push("grant_types", to_value(r.grant_types))
+    o.push("response_types", to_value(r.response_types))
+    if secret is .Some(s) {
+        o.push("client_secret", text(s))
+        o.push("client_secret_expires_at", int(0))
+    }
+    for (key, value) in [("client_uri", r.client_uri), ("logo_uri", r.logo_uri), ("scope", r.scope), ("application_type", r.application_type)] {
+        if value is .Some(v) { if !v.is_empty() { o.push(key, text(v)) } }
+    }
+    o.finish()
+}
+
+// Client ID metadata documents.
+
+/// Fetches the document a client's id points to: an address a stranger chose.
+pub service Documents {
+    /// The document's text. The failure says why, for the log.
+    fn fetch(url: str) -> str fails { NotFetched }
+}
+
+pub struct NotFetched { pub why: str }
+
+priv const MAX_DOCUMENT: u64 = 65_536
+
+/// Fetches over HTTPS from public addresses only, without following redirects.
+pub layer Documents.Live: Documents needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, tls.Tls,
+} {
+    fn fetch(url: str) -> str fails { NotFetched } {
+        provide { http.Client.Live } { get_document(url)? }
+    }
+}
+
+/// Fetches nothing: for an app without outside access, and for tests.
+pub layer Documents.None: Documents {
+    fn fetch(_url: str) -> str fails { NotFetched } { fail NotFetched { why: "fetching is off" } }
+}
+
+priv fn get_document(url: str) -> str needs { http.Client } fails { NotFetched } {
+    let timeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 5_000, total_ms: 5_000, idle_ms: 5_000 }
+    let options = http.RequestOptions { headers: [("Accept", "application/json")], timeout: .Some(timeout), max_response_bytes: .Some(MAX_DOCUMENT) }
+    let r = http.Client.get(url, options) catch { e => fail NotFetched { why: http.ClientError.describe(e) } }
+    if r.status < 200 || r.status > 299 { fail NotFetched { why: "it answered ${r.status}" } }
+    std.bytes.to_str(r.body) catch { _ => fail NotFetched { why: "it isn't text" } }
+}
+
+/// Whether a client's id is the address of a document about it.
+priv fn is_document_id(id: str) -> bool {
+    let url = std.url.parse(id) catch { _ => return false }
+    url.scheme == "https" && !url.host.is_empty() && url.path != "" && url.path != "/"
+}
+
+/// Hosts that are plainly this computer or its network. What a public name resolves to is
+/// checked when it is fetched.
+priv fn is_internal(host: str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.starts_with("[") { return true }
+    let parts = std.text.split(host, ".")
+    if parts.len() != 4 { return false }
+    let n: Vec<u64> = []
+    for p in parts { n.push(std.text.parse_u64(p) catch { _ => return false }) }
+    n[0] == 0 || n[0] == 10 || n[0] == 127 || (n[0] == 100 && n[1] >= 64 && n[1] <= 127) || (n[0] == 169 && n[1] == 254) ||
+        (n[0] == 172 && n[1] >= 16 && n[1] <= 31) || (n[0] == 192 && n[1] == 168)
+}
+
+priv fn document_client(id: str) -> Client needs { Documents, std.Log } fails { OAuthError } {
+    let url = std.url.parse(id) catch { _ => fail bad_document("The client metadata document is not valid") }
+    if is_internal(url.host) { fail bad_document("The client metadata document is on an internal host") }
+    let source = Documents.fetch(id) catch { NotFetched { why } => {
+        std.Log.warn("client metadata document not fetched", [.Str("client_id", id), .Str("cause", why)])
+        fail bad_document("The client metadata document could not be fetched")
+    } }
+    let doc = parse_json(std.text.trim(source)) ?? .Null
+    let name = std.text.trim(str_at(doc, "client_name") ?? "").clone()
+    let uris = strings(doc, "redirect_uris") ?? []
+    let named = str_at(doc, "client_id")
+    if named is .None || name.is_empty() || characters(name) > 200 || uris.is_empty() { fail bad_document("The client metadata document is not valid") }
+    if named != .Some(id.clone()) { fail bad_document("The client metadata document names another client_id") }
+    let method = str_at(doc, "token_endpoint_auth_method") ?? ""
+    if method != "" && method != "none" { fail bad_document("token_endpoint_auth_method $method is not supported for metadata-document clients") }
+    for uri in uris { if redirect_problem(uri) is .Some(p) { fail bad_document(p) } }
+    Client {
+        id: id.clone(), name, redirect_uris: uris, kind: .MetadataDocument,
+        client_uri: https_url(str_at(doc, "client_uri")), logo_uri: https_url(str_at(doc, "logo_uri")),
+    }
+}
+
+priv fn bad_document(description: str) -> OAuthError { oauth_error("invalid_client", description) }
+
+@derive(sql.Row)
+priv struct ClientRow {
+    id: str, name: str, redirect_uris: str, token_endpoint_auth_method: str,
+    secret_hash: Option<str>, client_uri: Option<str>, logo_uri: Option<str>,
+}
+
+priv fn registered_client(id: str) -> Client needs { sql.Db, std.Log } fails { OAuthError, http.Answered } {
+    let row = sql"SELECT id, name, redirect_uris, token_endpoint_auth_method, secret_hash, client_uri, logo_uri
+        FROM oauth_clients WHERE id = $id".query_opt<ClientRow>() catch { e => fail groot.api.db(e) }
+    let c = row ?? fail bad_client("Unknown client_id")
+    Client {
+        id: c.id, name: c.name, redirect_uris: std.json.decode<Vec<str>>(c.redirect_uris) ?? [], kind: .Registered,
+        auth_method: c.token_endpoint_auth_method, secret_hash: c.secret_hash, client_uri: c.client_uri, logo_uri: c.logo_uri,
+    }
+}
+
+priv fn find_client(id: str) -> Client needs { sql.Db, Documents, groot.Conf, std.Log } fails { OAuthError, http.Answered } {
+    if !is_document_id(id) { return registered_client(id)? }
+    if !groot.Conf.config().mcp.client_id_metadata_documents { fail bad_document("Client ID metadata documents are not accepted") }
+    document_client(id)?
+}
+
+// Client authentication.
+
+/// The fields of a form or a query. A name sent twice keeps its first value.
+pub struct Form { fields: std.Map<str, str> }
+
+pub fn Form.get(f: Form, name: str) -> Option<str> { f.fields.get_cloned(name) }
+/// The value of `name`, or "" when it wasn't sent.
+pub fn Form.of(f: Form, name: str) -> str { f.fields.get(name) ?? "" }
+
+priv fn form_of(encoded: str) -> Form {
+    let fields = std.Map.new<str, str>()
+    let at: u64 = 0
+    loop {
+        let start = at
+        let p = std.url.next_param(encoded, mut at) catch {
+            std.Malformed => { if at <= start { break }; continue },
+            NotFound {} => break,
+        }
+        if !fields.contains(p.key) { fields.insert(p.key, p.value) }
+    }
+    Form { fields }
+}
+
+/// The string members of a JSON object, for clients that post JSON.
+priv fn json_form(body: str) -> Form {
+    let fields = std.Map.new<str, str>()
+    if parse_json(body) is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { if values.get(i).as_str() is .Some(s) { fields.insert(keys.get(i).clone(), s.clone()) } }
+    }
+    Form { fields }
+}
+
+/// Checks a client's id, and its secret if it has one. Returns the id.
+priv fn authenticate_client(form: Form, authorization: str) -> str needs { sql.Db, std.Log } fails { OAuthError, http.Answered } {
+    let id = form.of("client_id")
+    let secret = form.of("client_secret")
+    if credentials(authorization, "Basic ") is .Some(encoded) {
+        let pair = basic_pair(encoded) ?? fail bad_client("Malformed Basic credentials")
+        id = pair.0.clone()
+        secret = pair.1.clone()
+    }
+    if id.is_empty() { fail bad_client("client_id is required") }
+    // A client with a document is public. Its code or refresh token is bound to its id.
+    if is_document_id(id) { return id }
+    let c = registered_client(id)?
+    if c.auth_method == "none" { return id }
+    let stored = c.secret_hash ?? ""
+    if secret.is_empty() || stored.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(groot.auth.digest(secret)), std.bytes.of_str(stored)) {
+        fail bad_client("Client authentication failed")
+    }
+    id
+}
+
+/// What follows `scheme` in an `Authorization` header, whatever its case.
+priv fn credentials(header: str, scheme: str) -> Option<str> {
+    let b = std.bytes.of_str(header)
+    if b.len() < scheme.len() || !std.bytes.eq_ignore_ascii_case(b, 0, scheme.len(), scheme) { return .None }
+    .Some(std.text.trim(header[scheme.len()..header.len()]).clone())
+}
+
+/// The id and secret of `Authorization: Basic`, each percent-encoded inside it.
+priv fn basic_pair(encoded: str) -> Option<(str, str)> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(std.text.trim(encoded)), .Standard) catch { _ => return .None }
+    let both = std.bytes.to_str(bytes) catch { _ => return .None }
+    let colon = std.text.find(both, ":") catch { _ => return .None }
+    let id = ""
+    let secret = ""
+    std.url.decode_segment(both[0..colon].clone(), mut id) catch { _ => return .None }
+    std.url.decode_segment(both[colon + 1..both.len()].clone(), mut secret) catch { _ => return .None }
+    .Some((id, secret))
+}

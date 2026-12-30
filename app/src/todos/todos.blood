@@ -2,7 +2,7 @@
 /// (this file), its routes (`routes.blood`) and its tests. Copy it to start your own.
 namespace app.todos
 
-@derive(sql.Row, std.Json, Eq, Show)
+@derive(sql.Row, std.Json, std.JsonSchema, Eq, Show)
 @std.Json(rename_all: "camelCase")
 pub struct Todo {
     pub id: i64,

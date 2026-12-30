@@ -4,7 +4,7 @@ namespace groot.jobs
 priv struct Token { token: str }
 
 /// The app the tests below call: the kit's routes and the test handlers.
-priv layer Site = { groot.Kit.Live, groot.storage.Store.Memory, groot.Kit.Http.App }
+priv layer Site = { groot.storage.Store.Memory, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App }
 
 /// The header line of a second account, which isn't an admin.
 priv fn member() -> str needs { http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.json.Bad } {

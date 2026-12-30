@@ -1,0 +1,154 @@
+/// Answers that stay open: a handler starts a stream of server-sent events, and any other code
+/// adds to it later by its topic.
+namespace groot
+
+/// The most streams open at once.
+pub const MAX_STREAMS: u64 = 1024
+
+/// A client that reads nothing for this long, or leaves this much unread, has lost its stream.
+priv const LOST_AFTER_MS: i64 = 60_000
+priv const MAX_UNREAD: u64 = 262_144
+
+/// A quiet stream gets a comment this often, so a proxy doesn't close it.
+priv const KEEPALIVE_MS: i64 = 15_000
+
+pub shareable service Streams {
+    /// Starts a stream on `topic` and returns the answer the handler gives. `first` is sent at
+    /// once and `last` when the server stops. `None` when too many are open.
+    fn open(topic: str, first: str, last: str) -> Option<http.Response>
+    /// Adds `events` to every stream on `topic`. They leave within a quarter of a second.
+    fn send(topic: str, events: str)
+    /// The topics that have a stream.
+    fn topics() -> Vec<str>
+    /// Sends every stream its `last` and ends it.
+    fn finish()
+    /// For the server: moves what stream `id` has waiting into `out`.
+    fn pull(id: u64, mut out: std.bytes.Bytes) -> http.PullStep
+}
+
+/// The header that tells the server which stream an answer is.
+priv const STREAM: str = "X-Groot-Stream"
+
+/// The stream an answer starts, if it starts one.
+pub fn stream_of(r: http.Response) -> Option<u64> {
+    let id = groot.api.response_header(r, STREAM)?
+    try { .Some(std.text.parse_u64(id)?) } catch { _ => .None }
+}
+
+/// One event of type `message`. `data` is one line.
+pub fn sse_message(data: str) -> str { "event: message\ndata: $data\n\n" }
+
+/// Marks `r` as an answer made of server-sent events.
+pub fn sse_headers(move r: http.Response) -> http.Response {
+    http.Response { content_type: "text/event-stream", ..r }
+        .with_header("Cache-Control", "no-cache, no-transform").with_header("X-Accel-Buffering", "no")
+}
+
+priv struct Stream { topic: str, waiting: str, last: str, ending: bool, read_at: i64, wrote_at: i64 }
+priv struct Open { by_id: std.Map<u64, Stream>, next: u64 }
+
+pub layer Streams.Memory: Streams needs { std.sys.Clock } {
+    let open: std.sync.Mutex<Open> = std.sync.Mutex.new(Open { by_id: std.Map.new<u64, Stream>(), next: 1 })
+    defer drop_streams(move open)
+
+    fn open(topic: str, first: str, last: str) -> Option<http.Response> {
+        let now = groot.time.now_ms()
+        open.with { mut o =>
+            forget_lost(mut o, now)
+            if o.by_id.len() >= MAX_STREAMS { return .None }
+            let id = o.next
+            o.next += 1
+            o.by_id.insert(id, Stream { topic: topic.clone(), waiting: first.clone(), last: last.clone(), ending: false, read_at: now, wrote_at: now })
+            .Some(sse_headers(http.Response.status(200)).with_header(STREAM, "$id"))
+        }
+    }
+
+    fn send(topic: str, events: str) {
+        open.with { mut o =>
+            o.by_id.for_each_mut { _id, mut s =>
+                if s.topic == topic && !s.ending {
+                    if s.waiting.len() + events.len() > MAX_UNREAD { s.ending = true } else { s.waiting.push(events) }
+                }
+            }
+        }
+    }
+
+    fn topics() -> Vec<str> {
+        let now = groot.time.now_ms()
+        open.with { mut o =>
+            forget_lost(mut o, now)
+            let out: Vec<str> = []
+            for s in o.by_id.values_view() { if !out.contains(s.topic) { out.push(s.topic.clone()) } }
+            out
+        }
+    }
+
+    fn finish() {
+        open.with { mut o =>
+            o.by_id.for_each_mut { _id, mut s => if !s.ending { s.waiting.push(s.last); s.ending = true } }
+        }
+    }
+
+    fn pull(id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now = groot.time.now_ms()
+        open.with { mut o =>
+            let s = o.by_id.remove(id) ?? return http.PullStep.Done
+            if !s.waiting.is_empty() {
+                out.push_str(s.waiting)
+                s.waiting = ""
+                s.wrote_at = now
+            }
+            if s.ending { return http.PullStep.Done }
+            if now - s.wrote_at >= KEEPALIVE_MS { out.push_str(": keepalive\n\n"); s.wrote_at = now }
+            s.read_at = now
+            o.by_id.insert(id, move s)
+            http.PullStep.Wait
+        }
+    }
+}
+
+priv fn forget_lost(mut o: Open, now: i64) {
+    let all = std.mem.replace(mut o.by_id, std.Map.new<u64, Stream>())
+    o.by_id = std.Map.filter(move all, { (_id: u64, s: Stream) -> bool => now - s.read_at < LOST_AFTER_MS })
+}
+
+priv fn drop_streams(move s: std.sync.Mutex<Open>) { let _ = std.sync.Mutex.into_inner(move s) }
+
+test "a stream carries its events and ends" {
+    provide { std.sys.Clock.Test, Streams.Memory } {
+        let id = stream_of(Streams.open("a", "1", "9").get()?).get()?
+        let other = stream_of(Streams.open("b", "x", "y").get()?).get()?
+        assert Streams.topics().len() == 2
+        assert pulled(id) == "1 Wait"
+        assert pulled(id) == " Wait"
+        Streams.send("a", "2")
+        Streams.send("a", "3")
+        assert pulled(id) == "23 Wait"
+        std.sys.Clock.sleep(std.time.seconds(15))
+        assert pulled(id) == ": keepalive\n\n Wait"
+        assert pulled(id) == " Wait"
+        // Nobody reads `b`.
+        std.sys.Clock.sleep(std.time.seconds(50))
+        assert Streams.topics() == ["a"].to_vec()
+        assert pulled(other) == " Done"
+        Streams.finish()
+        assert pulled(id) == "9 Done"
+        assert pulled(id) == " Done"
+        assert Streams.topics().is_empty()
+    }
+}
+
+test "streams are bounded" {
+    provide { std.sys.Clock.Test, Streams.Memory } {
+        for _ in 0..MAX_STREAMS { assert Streams.open("a", "", "") is .Some(_) }
+        assert Streams.open("a", "", "") is .None
+        Streams.send("a", "x".repeat(MAX_UNREAD + 1))
+        assert pulled(1) == " Done"
+    }
+}
+
+priv fn pulled(id: u64) -> str needs { Streams } {
+    let out = std.bytes.Bytes.new()
+    let step = Streams.pull(id, mut out)
+    "${out.to_str() ?? "?"} ${if step == .Wait { "Wait" } else { "Done" }}"
+}

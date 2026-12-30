@@ -20,11 +20,18 @@ pub service Kit {
 
     @http.mount(path: "/api/v1/storage")
     fn storage(mut r: http.At<groot.storage.Api.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/")
+    fn mcp_public(mut r: http.At<groot.mcp.Public.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/mcp")
+    fn mcp(mut r: http.At<groot.mcp.Api.Http.Routes>) -> http.Response
 }
 
 pub layer Kit.Live: Kit needs {
     sql.Db, crypto.Crypto, groot.Conf, groot.ratelimit.Limiter, std.sys.Random, std.sys.Clock, std.Log,
     groot.jobs.Handlers, groot.jobs.Wake, groot.storage.Store, std.sys.Fs,
+    groot.Streams, groot.mcp.Tools, groot.mcp.Documents,
 } {
     fn auth(mut r: http.At<groot.auth.Api.Http.Routes>) -> http.Response {
         let limits = Conf.config().rate_limits
@@ -70,5 +77,14 @@ pub layer Kit.Live: Kit needs {
             head = groot.ratelimit.guard("upload", limits.upload, "Too many file uploads from this IP, please try again later.", "UPLOAD_RATE_LIMIT_EXCEEDED", r.req) catch { http.Answered { answer } => return answer }
         }
         head.stamp(provide { groot.storage.Api.Live } { groot.storage.Api.Http.handle(mut r) })
+    }
+
+    fn mcp_public(mut r: http.At<groot.mcp.Public.Http.Routes>) -> http.Response {
+        provide { groot.mcp.Public.Live } { groot.mcp.Public.Http.handle(mut r) }
+    }
+
+    fn mcp(mut r: http.At<groot.mcp.Api.Http.Routes>) -> http.Response {
+        let user = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        provide { groot.auth.Caller.Is(move user), groot.mcp.Api.Live } { groot.mcp.Api.Http.handle(mut r) }
     }
 }

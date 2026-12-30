@@ -1,0 +1,498 @@
+/// Signing in: keys, the OAuth flow, and everything that must be refused.
+namespace groot.mcp
+
+// `printf %s "$VERIFIER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='`
+priv const VERIFIER: str = "groot-test-verifier-0123456789-abcdefghijklmnop"
+priv const CHALLENGE: str = "bnKy1gi_GQGJzl0r1z7U3sZxtm1oieTIb5_YjbXH_w8"
+
+priv const DOCUMENT: str = "https://client.example.com/oauth/metadata.json"
+
+/// Answers [[DOCUMENT]] with a good document, and other addresses with the text in their query.
+priv layer TestDocuments: Documents {
+    fn fetch(url: str) -> str fails { NotFetched } {
+        if url == DOCUMENT {
+            return r#" {"client_id":"https://client.example.com/oauth/metadata.json","client_name":"Inspector","redirect_uris":["http://localhost:6274/oauth/callback"],"client_uri":"https://client.example.com"} "#
+        }
+        let query = std.text.find(url, "?") catch { _ => fail NotFetched { why: "it answered 404" } }
+        form_of(url[query + 1..url.len()].clone()).of("doc")
+    }
+}
+
+priv fn json(method: http.Method, path: str, who: str, body: str) -> groot.testing.Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} { groot.testing.call(method, path, "Content-Type: application/json${if who.is_empty() { "" } else { "\r\n$who" }}", body) }
+
+/// Posts a form, as a client does.
+priv fn form(path: str, fields: Vec<(str, str)>, headers: str = "") -> groot.testing.Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let h = "Content-Type: application/x-www-form-urlencoded"
+    groot.testing.call(.Post, path, if headers.is_empty() { h } else { "$h\r\n$headers" }, query_of(fields))
+}
+
+/// Registers a client and returns what it was told.
+priv fn registered(body: str) -> std.json.Value needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} { parse_json(json(.Post, "/oauth/register", "", body).body) ?? .Null }
+
+/// Where `/oauth/authorize` sends the browser.
+priv fn sent_to(fields: Vec<(str, str)>) -> str needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let r = groot.testing.get("/oauth/authorize?${query_of(fields)}")
+    if r.status == 302 { r.header("Location") ?? "" } else { "${r.status} ${r.body}" }
+}
+
+priv fn asking(client_id: str, redirect_uri: str) -> Vec<(str, str)> {
+    [("client_id", client_id.clone()), ("redirect_uri", redirect_uri.clone()), ("response_type", "code"),
+        ("code_challenge", CHALLENGE.clone()), ("code_challenge_method", "S256"), ("state", "xyz")]
+}
+
+/// Field `name` in the query of `url`.
+priv fn in_query(url: str, name: str) -> str {
+    let at = std.text.find(url, "?") catch { _ => return "" }
+    form_of(url[at + 1..url.len()].clone()).of(name)
+}
+
+/// Asks as a client, approves as the user, and returns the code.
+priv fn approved(client_id: str, redirect_uri: str, me: str) -> str needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let id = in_query(sent_to(asking(client_id, redirect_uri)), "request")
+    let r = json(.Post, "/api/v1/mcp/authorizations/$id", me, "{\"approve\":true}")
+    in_query(field(r.body, "redirectTo"), "code")
+}
+
+/// The string under `name` in a body, or in its `data`.
+priv fn field(body: str, name: str) -> str {
+    let v = parse_json(body) ?? .Null
+    str_at(v, name) ?? str_at(v.get("data") ?? .Null, name) ?? ""
+}
+
+priv fn exchange(client_id: str, code: str) -> Vec<(str, str)> {
+    [("grant_type", "authorization_code"), ("client_id", client_id.clone()), ("code", code.clone()), ("code_verifier", VERIFIER.clone())]
+}
+
+priv fn basic(id: str, secret: str) -> str { "Authorization: Basic ${std.enc.base64_str(std.bytes.of_str("$id:$secret"), .Standard)}" }
+
+priv const PING: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+
+test "hashes and PKCE as others work them out" {
+    assert groot.auth.digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert challenge_of(VERIFIER) == CHALLENGE
+}
+
+test "discovery" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let _ = start()?
+                for path in ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"] {
+                    let r = groot.testing.get(path)
+                    assert wrong(path, r, 200, r#"{"resource":"https://app.example.com/mcp","authorization_servers":["https://app.example.com"],"scopes_supported":["mcp"],"bearer_methods_supported":["header"],"resource_name":"Groot"}"#) == ""
+                    assert r.header("Access-Control-Allow-Origin") == .Some("*")
+                }
+                assert groot.testing.get("/.well-known/oauth-protected-resource/other").status == 404
+                let r = groot.testing.get("/.well-known/oauth-authorization-server")
+                assert field(r.body, "issuer") == ORIGIN
+                assert field(r.body, "token_endpoint") == "https://app.example.com/oauth/token"
+                assert field(r.body, "registration_endpoint") == "https://app.example.com/oauth/register"
+                assert r.body.contains(r#""code_challenge_methods_supported":["S256"]"#)
+                assert r.body.contains(r#""client_id_metadata_document_supported":true"#)
+            }
+        }
+    }
+}
+
+test "the endpoint at another path" {
+    provide { TestHost } {
+        provide { TestConf(.OtherPath), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                assert groot.testing.call(.Post, "/ai/tools", "$key\r\n$OLD", PING).body == sse([r#"{"result":{},"jsonrpc":"2.0","id":1}"#])
+                assert groot.testing.get("/.well-known/oauth-protected-resource/ai/tools").body.contains("https://app.example.com/ai/tools")
+                let r = groot.testing.call(.Post, "/ai/tools", OLD, PING)
+                assert (r.header("WWW-Authenticate") ?? "").contains("/.well-known/oauth-protected-resource/ai/tools\"")
+            }
+        }
+    }
+}
+
+test "the whole OAuth flow" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = start()?
+                let lost = groot.testing.call(.Post, "/mcp", OLD, PING)
+                assert wrong("no token", lost, 401, r#"{"error":"invalid_request","error_description":"Authorization required"}"#) == ""
+                let where_to = r#"Bearer resource_metadata="https://app.example.com/.well-known/oauth-protected-resource/mcp", scope="mcp""#
+                assert lost.header("WWW-Authenticate") == .Some(where_to.clone())
+
+                let client = registered(r#"{"client_name":"Claude","redirect_uris":["http://127.0.0.1:3000/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}"#)
+                let client_id = str_at(client, "client_id").get()?
+                assert client.encode() == "{\"client_id\":\"$client_id\",\"client_id_issued_at\":1700000000,\"client_name\":\"Claude\",\"redirect_uris\":[\"http://127.0.0.1:3000/callback\"],\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+
+                // On this computer any port will do.
+                let redirect = "http://127.0.0.1:4567/callback"
+                let page = sent_to(asking(client_id, redirect))
+                let id = in_query(page, "request")
+                assert page == "/connect?request=$id"
+                assert groot.testing.get("/api/v1/mcp/authorizations/$id").status == 401
+                let shown = groot.testing.get("/api/v1/mcp/authorizations/$id", me)
+                assert shown.body == "{\"success\":true,\"data\":{\"id\":\"$id\",\"client\":{\"id\":\"$client_id\",\"name\":\"Claude\",\"uri\":null,\"logoUri\":null,\"kind\":\"registered\",\"host\":null},\"redirectUri\":\"$redirect\",\"redirectHost\":\"127.0.0.1:4567\",\"redirectIsLoopback\":true,\"scopes\":[{\"name\":\"mcp\",\"description\":\"Use this app's MCP tools, resources and prompts as you\"}]}}"
+
+                let back = field(json(.Post, "/api/v1/mcp/authorizations/$id", me, "{\"approve\":true}").body, "redirectTo")
+                let code = in_query(back, "code")
+                assert code.starts_with("groot_ac_")
+                assert back == "$redirect?code=$code&iss=https%3A%2F%2Fapp.example.com&state=xyz"
+                assert groot.testing.get("/api/v1/mcp/authorizations/$id", me).code() == "AUTHORIZATION_REQUEST_NOT_FOUND"
+
+                let asked = exchange(client_id, code)
+                asked.push(("redirect_uri", redirect))
+                asked.push(("resource", "https://app.example.com/mcp"))
+                let first = form("/oauth/token", asked)
+                assert first.status == 200
+                assert first.header("Cache-Control") == .Some("no-store")
+                let access = field(first.body, "access_token")
+                let refresh_token = field(first.body, "refresh_token")
+                assert first.body == "{\"access_token\":\"$access\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"$refresh_token\",\"scope\":\"mcp\"}"
+                assert access.starts_with("groot_at_") && refresh_token.starts_with("groot_rt_")
+                assert wrong("a code works once", form("/oauth/token", asked), 400, r#"{"error":"invalid_grant","error_description":"The authorization code is invalid or expired"}"#) == ""
+                assert sql"SELECT access_token_hash FROM oauth_grants".scalar<str>()? == groot.auth.digest(access)
+
+                let bearer = "Authorization: Bearer $access"
+                let who = call_mcp(.Post, bearer, OLD, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami","arguments":{}}}"#)
+                assert who.body.contains(r#""structuredContent":{"email":"ada@example.com","via":"oauth"}"#)
+                let tools = call_mcp(.Post, bearer, OLD, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).body
+                assert tools.contains("\"whoami\"") && tools.contains("\"add\"") && !tools.contains("admin_only")
+                assert groot.testing.get("/api/v1/mcp/connections", me).body == "{\"success\":true,\"data\":[{\"id\":1,\"clientId\":\"$client_id\",\"clientName\":\"Claude\",\"scopes\":[\"mcp\"],\"lastUsedAt\":\"2023-11-14T22:13:20.000Z\",\"createdAt\":\"2023-11-14T22:13:20.000Z\"}]}"
+
+                // A refresh replaces both tokens.
+                std.sys.Clock.sleep(std.time.seconds(600))
+                let again: Vec<(str, str)> = [("grant_type", "refresh_token"), ("client_id", client_id.clone()), ("refresh_token", refresh_token)]
+                let next = form("/oauth/token", again)
+                let next_bearer = "Authorization: Bearer ${field(next.body, "access_token")}"
+                assert next.status == 200 && next_bearer != bearer
+                assert wrong("a refresh token works once", form("/oauth/token", again), 400, r#"{"error":"invalid_grant","error_description":"The refresh token is invalid or expired"}"#) == ""
+                let old = call_mcp(.Post, bearer, OLD, PING)
+                assert wrong("old token", old, 401, r#"{"error":"invalid_token","error_description":"The access token is invalid or expired"}"#) == ""
+                assert old.header("WWW-Authenticate") == .Some("$where_to, error=\"invalid_token\", error_description=\"The access token is invalid or expired\"")
+                assert call_mcp(.Post, next_bearer, OLD, PING).status == 200
+
+                // An access token lasts an hour. The refresh token outlives it.
+                std.sys.Clock.sleep(std.time.seconds(3600))
+                assert call_mcp(.Post, next_bearer, OLD, PING).status == 401
+                let last = form("/oauth/token", [("grant_type", "refresh_token"), ("client_id", client_id.clone()), ("refresh_token", field(next.body, "refresh_token")), ("scope", "mcp")])
+                assert last.status == 200
+
+                // Revoking one token ends both.
+                let last_refresh = field(last.body, "refresh_token")
+                let gone = form("/oauth/revoke", [("client_id", client_id.clone()), ("token", last_refresh.clone())])
+                assert gone.status == 200 && gone.body == ""
+                assert call_mcp(.Post, "Authorization: Bearer ${field(last.body, "access_token")}", OLD, PING).status == 401
+                assert form("/oauth/token", [("grant_type", "refresh_token"), ("client_id", client_id.clone()), ("refresh_token", last_refresh)]).status == 400
+                assert form("/oauth/revoke", [("client_id", client_id), ("token", "nope")]).status == 200
+            }
+        }
+    }
+}
+
+test "a client with a secret, and what the token endpoint refuses" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = start()?
+                let redirect = "https://client.example.com/cb"
+                let client = registered(r#"{"client_name":"Web app","redirect_uris":["https://client.example.com/cb"]}"#)
+                let id = str_at(client, "client_id").get()?
+                let secret = str_at(client, "client_secret").get()?
+                assert str_at(client, "token_endpoint_auth_method") == .Some("client_secret_basic")
+                assert secret.starts_with("groot_cs_")
+                assert sql"SELECT secret_hash FROM oauth_clients WHERE id = $id".scalar<str>()? == groot.auth.digest(secret)
+
+                let code = approved(id, redirect, me)
+                let none = form("/oauth/token", exchange(id, code))
+                assert wrong("no secret", none, 401, r#"{"error":"invalid_client","error_description":"Client authentication failed"}"#) == ""
+                assert none.header("WWW-Authenticate") == .Some("Basic realm=\"oauth\"")
+                assert form("/oauth/token", exchange("", code), basic(id, "wrong")).status == 401
+                assert form("/oauth/token", exchange("", code), "Authorization: Basic !!").body.contains("Malformed Basic credentials")
+                assert form("/oauth/token", exchange("", code), basic(id, "%zz")).body.contains("Malformed Basic credentials")
+
+                // A wrong verifier spends the code.
+                let bad: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code.clone()), ("code_verifier", "not-the-verifier")]
+                assert wrong("verifier", form("/oauth/token", bad, basic(id, secret)), 400, r#"{"error":"invalid_grant","error_description":"code_verifier does not match the code_challenge"}"#) == ""
+                assert form("/oauth/token", exchange("", code), basic(id, secret)).status == 400
+
+                let elsewhere = exchange("", approved(id, redirect, me))
+                elsewhere.push(("redirect_uri", "https://client.example.com/other"))
+                assert field(form("/oauth/token", elsewhere, basic(id, secret)).body, "error_description") == "redirect_uri does not match the authorization request"
+                let other = exchange("", approved(id, redirect, me))
+                other.push(("resource", "https://other.example.com/mcp"))
+                assert field(form("/oauth/token", other, basic(id, secret)).body, "error") == "invalid_target"
+
+                // Another client can't use the code.
+                let stolen = str_at(registered(r#"{"redirect_uris":["https://b.example.com/cb"],"token_endpoint_auth_method":"none"}"#), "client_id").get()?
+                assert field(form("/oauth/token", exchange(stolen, approved(id, redirect, me))).body, "error") == "invalid_grant"
+
+                // The secret in the header, in the form, and all of it as JSON.
+                assert form("/oauth/token", exchange("", approved(id, redirect, me)), basic(id, secret)).status == 200
+                let posted_secret = exchange(id, approved(id, redirect, me))
+                posted_secret.push(("client_secret", secret.clone()))
+                assert form("/oauth/token", posted_secret).status == 200
+                let as_json = "{\"grant_type\":\"authorization_code\",\"client_id\":\"$id\",\"client_secret\":\"$secret\",\"code\":\"${approved(id, redirect, me)}\",\"code_verifier\":\"$VERIFIER\"}"
+                assert json(.Post, "/oauth/token", "", as_json).status == 200
+
+                assert wrong("grant", form("/oauth/token", [("grant_type", "password")]), 400, r#"{"error":"unsupported_grant_type","error_description":"grant_type password is not supported"}"#) == ""
+                assert form("/oauth/token", []).body.contains("grant_type is required")
+                // A code lasts five minutes.
+                let late = approved(id, redirect, me)
+                std.sys.Clock.sleep(std.time.seconds(301))
+                assert form("/oauth/token", exchange("", late), basic(id, secret)).status == 400
+            }
+        }
+    }
+}
+
+test "requests that can't be approved" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = start()?
+                let id = str_at(registered(r#"{"redirect_uris":["https://client.example.com/cb"],"token_endpoint_auth_method":"none"}"#), "client_id").get()?
+
+                // Nothing goes to an address that isn't known to be the client's.
+                assert sent_to([("client_id", "nobody")]) == "/connect?error=invalid_client&error_description=Unknown+client_id"
+                assert sent_to([]) == "/connect?error=invalid_request&error_description=client_id+is+required"
+                for uri in ["https://evil.example.com/cb", "https://client.example.com/cb/", "https://client.example.com/cb?x=1", "https://client.example.com:8443/cb", "javascript:alert(1)", "é"] {
+                    assert sent_to(asking(id, uri)) == "/connect?error=invalid_request&error_description=redirect_uri+is+not+registered+for+this+client"
+                }
+                // Other problems do.
+                let base = "https://client.example.com/cb"
+                assert sent_to([("client_id", id.clone()), ("response_type", "code"), ("state", "s1")]) ==
+                    "$base?error=invalid_request&error_description=code_challenge+is+required+%28PKCE%29&iss=https%3A%2F%2Fapp.example.com&state=s1"
+                assert sent_to([("client_id", id.clone()), ("response_type", "token")]).contains("error=unsupported_response_type")
+                assert sent_to([("client_id", id.clone()), ("response_type", "code"), ("code_challenge", CHALLENGE.clone())]).contains("code_challenge_method+must+be+S256")
+                let wide = asking(id, base)
+                wide.push(("scope", "mcp admin"))
+                assert sent_to(wide).contains("error=invalid_scope&error_description=Unknown+scope%3A+admin")
+                let other = asking(id, base)
+                other.push(("resource", "https://other.example.com/mcp"))
+                assert sent_to(other).contains("error=invalid_target")
+
+                let asked = in_query(sent_to(asking(id, base)), "request")
+                assert json(.Post, "/api/v1/mcp/authorizations/$asked", me, "{}").code() == "VALIDATION_ERROR"
+                assert field(json(.Post, "/api/v1/mcp/authorizations/$asked", me, "{\"approve\":false}").body, "redirectTo") ==
+                    "$base?error=access_denied&error_description=The+user+denied+the+request&iss=https%3A%2F%2Fapp.example.com&state=xyz"
+                assert json(.Post, "/api/v1/mcp/authorizations/$asked", me, "{\"approve\":true}").status == 404
+                // A request waits ten minutes.
+                let late = in_query(sent_to(asking(id, base)), "request")
+                std.sys.Clock.sleep(std.time.seconds(601))
+                assert groot.testing.get("/api/v1/mcp/authorizations/$late", me).status == 404
+            }
+        }
+    }
+}
+
+test "registrations that are refused" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let _ = start()?
+                for (body, error, description) in [
+                    (r#"{"redirect_uris":["http://example.com/cb"]}"#, "invalid_redirect_uri", "http://example.com/cb must use HTTPS (plain HTTP is allowed only for localhost)"),
+                    (r#"{"redirect_uris":["javascript:alert(1)"]}"#, "invalid_redirect_uri", "javascript:alert(1) uses a forbidden scheme"),
+                    (r#"{"redirect_uris":["/cb"]}"#, "invalid_redirect_uri", "/cb is not an absolute URI"),
+                    (r#"{"redirect_uris":["https://a.example.com/#x"]}"#, "invalid_redirect_uri", "https://a.example.com/#x has a fragment"),
+                    (r#"{"redirect_uris":[]}"#, "invalid_client_metadata", "redirect_uris: redirect_uris is required"),
+                    ("{}", "invalid_client_metadata", "redirect_uris: Invalid input: expected array, received undefined"),
+                    (r#"{"redirect_uris":[1]}"#, "invalid_client_metadata", "redirect_uris: Invalid input: expected array"),
+                    ("[]", "invalid_client_metadata", "body: Invalid input: expected object"),
+                    ("nonsense", "invalid_client_metadata", "body: Invalid input: expected object"),
+                    (r#"{"redirect_uris":["https://a.example.com/"],"client_name":" "}"#, "invalid_client_metadata", "client_name: Too small: expected string to have >=1 characters"),
+                    (r#"{"redirect_uris":["https://a.example.com/"],"grant_types":["password"]}"#, "invalid_client_metadata", "grant_type password is not supported"),
+                    (r#"{"redirect_uris":["https://a.example.com/"],"response_types":["token"]}"#, "invalid_client_metadata", "Only the code response type is supported"),
+                    (r#"{"redirect_uris":["https://a.example.com/"],"token_endpoint_auth_method":"private_key_jwt"}"#, "invalid_client_metadata",
+                        r#"token_endpoint_auth_method: Invalid option: expected one of "none"|"client_secret_basic"|"client_secret_post""#),
+                ] {
+                    let r = json(.Post, "/oauth/register", "", body)
+                    assert r.status == 400
+                    assert field(r.body, "error") == error
+                    assert field(r.body, "error_description") == description
+                }
+                let app = registered(r#"{"redirect_uris":["cursor://anysphere/oauth","http://[::1]:9/cb"],"client_uri":"javascript:alert(1)","logo_uri":"https://A.example.com"}"#)
+                assert str_at(app, "client_name") == .Some("Unnamed MCP client")
+                assert str_at(app, "logo_uri") == .Some("https://a.example.com/")
+                assert !has(app, "client_uri")
+            }
+        }
+    }
+}
+
+test "a client known by its document" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = start()?
+                let page = sent_to([("client_id", DOCUMENT.clone()), ("response_type", "code"), ("code_challenge", CHALLENGE.clone()), ("code_challenge_method", "S256")])
+                let shown = groot.testing.get("/api/v1/mcp/authorizations/${in_query(page, "request")}", me).body
+                assert shown.contains(r#""client":{"id":"https://client.example.com/oauth/metadata.json","name":"Inspector","uri":"https://client.example.com/","logoUri":null,"kind":"metadata-document","host":"client.example.com"}"#)
+                assert shown.contains(r#""redirectUri":"http://localhost:6274/oauth/callback","redirectHost":"localhost:6274","redirectIsLoopback":true"#)
+                let code = approved(DOCUMENT, "http://localhost:6274/oauth/callback", me)
+                assert form("/oauth/token", exchange(DOCUMENT, code)).status == 200
+
+                for (host, want) in [
+                    ("127.0.0.1", "is on an internal host"), ("2130706433", "is on an internal host"), ("0x7f.1", "is on an internal host"),
+                    ("[::1]", "is on an internal host"), ("10.1.2.3", "is on an internal host"), ("169.254.169.254", "is on an internal host"),
+                    ("printer.local", "is on an internal host"), ("gone.example.com", "could not be fetched"),
+                ] { assert in_query(sent_to([("client_id", "https://$host/meta.json")]), "error_description") == "The client metadata document $want" }
+
+                let about = "https://client.example.com/doc?doc="
+                for (doc, want) in [
+                    ("nonsense", "The client metadata document is not valid"),
+                    ("[]", "The client metadata document is not valid"),
+                    (r#"{"client_id":"x","client_name":"n","redirect_uris":[]}"#, "The client metadata document is not valid"),
+                    (r#"{"client_id":"x","client_name":"n","redirect_uris":["https://a.example.com"]}"#, "The client metadata document names another client_id"),
+                ] { assert in_query(sent_to([("client_id", "$about$doc")]), "error_description") == want }
+            }
+        }
+    }
+}
+
+test "what the settings turn off" {
+    provide { TestHost } {
+        provide { TestConf(.NoRegistration), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let _ = start()?
+                assert wrong("register", json(.Post, "/oauth/register", "", r#"{"redirect_uris":["https://a.example.com/cb"]}"#), 400,
+                    r#"{"error":"invalid_request","error_description":"Dynamic client registration is disabled"}"#) == ""
+                assert !groot.testing.get("/.well-known/oauth-authorization-server").body.contains("registration_endpoint")
+            }
+        }
+        provide { TestConf(.NoDocuments), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let _ = start()?
+                assert in_query(sent_to([("client_id", DOCUMENT.clone())]), "error_description") == "Client ID metadata documents are not accepted"
+            }
+        }
+        provide { TestConf(.FewRequests), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let _ = start()?
+                assert form("/oauth/token", []).status == 400
+                assert form("/oauth/revoke", []).status == 401
+                let r = form("/oauth/token", [])
+                assert r.status == 429
+                assert r.code() == "RATE_LIMIT_EXCEEDED"
+                assert groot.testing.get("/.well-known/oauth-authorization-server").status == 200
+            }
+        }
+    }
+}
+
+test "API keys" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = start()?
+                assert groot.testing.get("/api/v1/mcp/keys").code() == "SESSION_INVALID"
+                assert groot.testing.get("/api/v1/mcp/server", me).body == r#"{"success":true,"data":{"url":"https://app.example.com/mcp","issuer":"https://app.example.com"}}"#
+                for (body, want) in [
+                    ("{}", r#""details":{"name":["Invalid input: expected string, received undefined"]}"#),
+                    (r#"{"name":"  "}"#, r#""details":{"name":["Name is required"]}"#),
+                    (r#"{"name":"CI","expiresInDays":0}"#, r#""details":{"expiresInDays":["Too small: expected number to be >0"]}"#),
+                    (r#"{"name":"CI","expiresInDays":1.5}"#, r#""details":{"expiresInDays":["Invalid input: expected int, received number"]}"#),
+                    (r#"{"name":"CI","expiresInDays":1e300}"#, r#""details":{"expiresInDays":["Too big: expected number to be <=3650"]}"#),
+                ] {
+                    let r = json(.Post, "/api/v1/mcp/keys", me, body)
+                    assert r.status == 400
+                    assert r.body.contains(want)
+                }
+
+                let made = json(.Post, "/api/v1/mcp/keys", me, r#"{"name":" Cursor ","expiresInDays":1}"#)
+                let secret = field(made.body, "secret")
+                assert made.status == 201
+                assert secret.starts_with("groot_sk_") && secret.len() == 52
+                let shown = "{\"id\":1,\"name\":\"Cursor\",\"prefix\":\"${secret[0..13]}\",\"lastUsedAt\":null,\"expiresAt\":\"2023-11-15T22:13:20.000Z\",\"createdAt\":\"2023-11-14T22:13:20.000Z\"}"
+                assert made.body == "{\"success\":true,\"data\":{\"apiKey\":$shown,\"secret\":\"$secret\"}}"
+                assert sql"SELECT key_hash FROM api_keys".scalar<str>()? == groot.auth.digest(secret)
+
+                let bearer = "Authorization: Bearer $secret"
+                let who = call_mcp(.Post, bearer, OLD, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami"}}"#)
+                assert who.body.contains(r#""structuredContent":{"email":"ada@example.com","via":"api_key"}"#)
+                assert groot.testing.get("/api/v1/mcp/keys", me).body.contains("\"lastUsedAt\":\"2023-11-14T22:13:20.000Z\"")
+                // An API key opens the endpoint and nothing else.
+                assert groot.testing.get("/api/v1/mcp/keys", bearer).status == 401
+
+                std.sys.Clock.sleep(std.time.seconds(90_000))
+                assert field(call_mcp(.Post, bearer, OLD, PING).body, "error_description") == "The API key is invalid, deleted or expired"
+
+                let forever = json(.Post, "/api/v1/mcp/keys", me, r#"{"name":"forever"}"#)
+                assert forever.body.contains("\"expiresAt\":null")
+                assert groot.testing.call(.Delete, "/api/v1/mcp/keys/2", me).status == 204
+                assert groot.testing.call(.Delete, "/api/v1/mcp/keys/2", me).body.contains("API key not found")
+                assert groot.testing.call(.Delete, "/api/v1/mcp/keys/abc", me).body.contains("Invalid id format")
+                assert call_mcp(.Post, "Authorization: Bearer ${field(forever.body, "secret")}", OLD, PING).status == 401
+            }
+        }
+    }
+}
+
+test "disconnecting an app, and users apart" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = start()?
+                let redirect = "https://client.example.com/cb"
+                let id = str_at(registered(r#"{"redirect_uris":["https://client.example.com/cb"],"token_endpoint_auth_method":"none"}"#), "client_id").get()?
+                let bearer = "Authorization: Bearer ${field(form("/oauth/token", exchange(id, approved(id, redirect, me))).body, "access_token")}"
+                let key = json(.Post, "/api/v1/mcp/keys", me, r#"{"name":"mine"}"#)
+                assert call_mcp(.Post, bearer, OLD, PING).status == 200
+
+                // Someone else sees and removes nothing of hers.
+                let eve = groot.auth.create_user(groot.auth.CreateUser { email: "eve@example.com", password: "correct horse", name: .None }, false) catch { http.Answered { .. } => fail std.json.Bad { at: 0, field: .None, expected: "", found: .Missing } }
+                assert (try delete_connection(eve.id, 1)) is .Err(_)
+                assert (try delete_key(eve.id, 1)) is .Err(_)
+                assert call_mcp(.Post, bearer, OLD, PING).status == 200
+
+                // A token for another address of the server isn't good here.
+                let _ = sql"UPDATE oauth_grants SET resource = 'https://old.example.com/mcp'".exec()?
+                assert field(call_mcp(.Post, bearer, OLD, PING).body, "error_description") == "The access token was issued for another resource"
+                let _ = sql"UPDATE oauth_grants SET resource = 'https://app.example.com/mcp/', scope = 'other'".exec()?
+                let narrow = call_mcp(.Post, bearer, OLD, PING)
+                assert wrong("scope", narrow, 403, r#"{"error":"insufficient_scope","error_description":"The mcp scope is required"}"#) == ""
+                let _ = sql"UPDATE oauth_grants SET scope = 'mcp'".exec()?
+
+                assert groot.testing.call(.Delete, "/api/v1/mcp/connections/1", me).status == 204
+                assert call_mcp(.Post, bearer, OLD, PING).status == 401
+                assert groot.testing.call(.Delete, "/api/v1/mcp/connections/1", me).body.contains("Connection not found")
+
+                // An account takes its keys and connections with it.
+                let _ = form("/oauth/token", exchange(id, approved(id, redirect, me)))
+                assert key.status == 201
+                assert sql"SELECT (SELECT COUNT(*) FROM api_keys) + (SELECT COUNT(*) FROM oauth_grants)".scalar<i64>()? == 2
+                let _ = sql"DELETE FROM users WHERE id = 1".exec()?
+                assert sql"SELECT (SELECT COUNT(*) FROM api_keys) + (SELECT COUNT(*) FROM oauth_grants)".scalar<i64>()? == 0
+            }
+        }
+    }
+}
+
+test "forms and headers from strangers never stop the server" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { groot.jobs.Off, groot.storage.Store.Memory, TestTools, TestDocuments, groot.Kit.Live, groot.Kit.Http.App } {
+                let _ = start()?
+                for text in ["%", "%zz=%e9&client_id=%ff%fe", "client_id=%F0%9F&=&&&", "é=é&client_id=é", "client_id=https://é/%00", "client_id=https://client.example.com/doc?doc={"] {
+                    // 400: Blood's HTTP parser refuses a target with a bad escape or a raw byte.
+                    let r = groot.testing.get("/oauth/authorize?$text")
+                    assert r.status == 302 || r.status == 400
+                    assert groot.testing.call(.Post, "/oauth/token", "Content-Type: application/x-www-form-urlencoded", text).status == 400
+                    assert groot.testing.call(.Post, "/oauth/token", "Content-Type: application/json", text).status == 400
+                    assert groot.testing.call(.Post, "/oauth/register", "Content-Type: application/json", text).status == 400
+                }
+                for header in ["é", "Basic", "Basic é", "Basicé", "Basic /w==", "Basic Og=="] {
+                    assert form("/oauth/revoke", [], "Authorization: $header").status == 401
+                }
+            }
+        }
+    }
+}

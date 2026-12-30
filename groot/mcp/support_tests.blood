@@ -1,0 +1,114 @@
+/// What the tests of this folder share: an app with a few tools, its settings and its clock.
+namespace groot.mcp
+
+priv const ORIGIN: str = "https://app.example.com"
+
+/// 14 November 2023, 22:13:20 UTC.
+priv const START_MS: i64 = 1_700_000_000_000
+
+priv bundle TestHost = { std.sys.Host, crypto.Unaudited, std.Log.Null }
+priv bundle TestState = { std.sys.Clock.Test, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, groot.Streams.Memory }
+
+@derive(Copy, Eq)
+priv enum Variant { Plain, ModernOnly, NoRegistration, NoDocuments, FewRequests, OtherPath }
+
+priv layer TestConf(variant: Variant): groot.Conf {
+    fn env() -> groot.config.Env { test_env() }
+    fn config() -> groot.config.Config {
+        let c = groot.config.Config.default(test_env())
+        c.mcp.legacy_clients = variant != .ModernOnly
+        c.mcp.dynamic_client_registration = variant != .NoRegistration
+        c.mcp.client_id_metadata_documents = variant != .NoDocuments
+        if variant == .FewRequests { c.rate_limits.oauth.max = 2 }
+        if variant == .OtherPath { c.mcp.path = "/ai/tools" }
+        c
+    }
+}
+
+priv fn test_env() -> groot.config.Env {
+    groot.config.Env.parse([("APP_ENV", "test"), ("ORIGIN", ORIGIN.clone())]) catch { _ => groot.config.Env { mode: "test" } }
+}
+
+@derive(std.Json)
+priv struct Add { a: i64, b: i64 }
+@derive(std.Json)
+priv struct Sum { sum: i64 }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Progress { progress_token: i64, progress: i64, total: i64 }
+
+/// `add`, `find_post`, `admin_only`, which Ada may not see, and `progress`, which she sees once
+/// her name is Progress.
+priv layer TestTools: Tools {
+    fn list(caller: Caller) -> Vec<Tool> {
+        let tools = [
+            Tool.new("add", "", "Add two numbers.").takes_schema(
+                r#"{"type":"object","properties":{"a":{"type":"integer","maximum":100},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}"#),
+            Tool.new("find_post", "", ""),
+        ].to_vec()
+        if caller.user.email == "root@example.com" { tools.push(Tool.new("admin_only", "", "")) }
+        if caller.user.name == .Some("Progress") { tools.push(Tool.new("progress", "", "notifies first")) }
+        tools
+    }
+    fn call(mut c: Call) -> Reply fails { http.Answered } {
+        match c.name {
+            "add" => {
+                let given = c.args<Add>()?
+                Reply.of(Sum { sum: given.a + given.b })
+            },
+            "find_post" => fail groot.api.not_found("Post not found"),
+            "progress" => {
+                c.notify("notifications/progress", Progress { progress_token: 7, progress: 1, total: 2 })
+                Reply.text("done")
+            },
+            _ => fail no_tool(c.name),
+        }
+    }
+}
+
+/// Sets the clock and the tables up, and signs Ada in. Returns her session's header line.
+priv fn start() -> str needs { http.App, groot.Conf, sql.Db, crypto.Crypto, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.json.Bad } {
+    std.sys.Clock.sleep(std.time.millis(START_MS))
+    let _ = groot.db.migrate([])?
+    groot.testing.sign_in()?
+}
+
+/// The same with an API key for her. Returns the key's header line.
+priv fn start_with_key() -> str needs { http.App, groot.Conf, sql.Db, crypto.Crypto, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.json.Bad } {
+    let _ = start()?
+    let key = create_key(1, "test", .None) catch { http.Answered { .. } => return "" }
+    "Authorization: Bearer ${key.secret}"
+}
+
+priv fn call_mcp(method: http.Method, key: str, headers: str, body: str) -> groot.testing.Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    groot.testing.call(method, "/mcp", if headers.is_empty() { key.clone() } else { "$key\r\n$headers" }, body)
+}
+
+/// Headers of a client of the 2025 revisions.
+priv const OLD: str = "Content-Type: application/json\r\nAccept: application/json, text/event-stream"
+
+/// Headers of a client of the current one.
+priv fn current(method: str, name: str = "") -> str {
+    let h = "$OLD\r\nMCP-Protocol-Version: $PROTOCOL\r\nMcp-Method: $method"
+    if name.is_empty() { h } else { "$h\r\nMcp-Name: $name" }
+}
+
+priv fn sse(messages: Vec<str>) -> str { std.text.join(messages.map { m => groot.sse_message(m) }, "") }
+
+/// What is wrong with an answer, naming the case it belongs to. "" when nothing is.
+priv fn wrong(name: str, r: groot.testing.Answer, status: u16, want: str) -> str {
+    if r.status != status { return "$name: ${r.status} ${r.body}" }
+    if r.body != want {
+        // Start a little before the first difference: a test shows only the start of a long text.
+        let got = std.bytes.of_str(r.body)
+        let expected = std.bytes.of_str(want)
+        let at: u64 = 0
+        loop { if at >= got.len() || at >= expected.len() || got[at] != expected[at] { break }; at += 1 }
+        let from = std.u64.saturating_sub(at, 20)
+        return "$name: got ${utf8(got[from..got.len()])}, not ${utf8(expected[from..expected.len()])}"
+    }
+    let kind = if want.is_empty() { "" } else if want.starts_with("event:") { "text/event-stream" } else { "application/json" }
+    if r.raw.content_type == kind { "" } else { "$name: content type ${r.raw.content_type}" }
+}

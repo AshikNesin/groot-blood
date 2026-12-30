@@ -210,6 +210,14 @@ pub struct Mcp {
     pub dynamic_client_registration: bool = true,
     pub access_token_ttl_ms: i64 = 3_600_000,
     pub refresh_token_ttl_ms: i64 = 2_592_000_000,
+    /// Also serve clients that speak the 2025 protocol versions.
+    pub legacy_clients: bool = true,
+    /// Accept a client whose id is the HTTPS address of a document about it.
+    pub client_id_metadata_documents: bool = true,
+    /// What clients are told about the server.
+    pub server_name: str = "groot",
+    pub server_version: str = "1.0.0",
+    pub instructions: str = "",
 }
 
 /// The application's settings.

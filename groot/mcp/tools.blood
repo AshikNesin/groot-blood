@@ -1,0 +1,209 @@
+/// What an app writes to offer tools: [[Tools]], [[Tool]], [[Call]] and [[Reply]].
+namespace groot.mcp
+
+/// The app's tools. The kit adds `whoami` to them.
+///
+/// A feature brings its tools as a layer over the ones before it, so an app stacks them:
+/// `provide { groot.mcp.Tools.None, app.todos.Tools, app.notes.Tools } { .. }`.
+///
+/// ```
+/// pub layer Tools: groot.mcp.Tools needs { groot.mcp.Tools, sql.Db, std.sys.Clock, std.Log } {
+///     fn list(caller: groot.mcp.Caller) -> Vec<groot.mcp.Tool> {
+///         let tools = groot.mcp.Tools.list(caller)
+///         tools.push(groot.mcp.Tool.new("add_note", "Add note", "Save a note.").takes<NewNote>().gives<Note>())
+///         tools
+///     }
+///     fn call(mut c: groot.mcp.Call) -> groot.mcp.Reply fails { http.Answered } {
+///         match c.name {
+///             "add_note" => groot.mcp.Reply.of(create(c.args<NewNote>()?)?),
+///             _ => groot.mcp.Tools.call(mut c)?,
+///         }
+///     }
+/// }
+/// ```
+pub service Tools {
+    /// The tools `caller` may use. One left out can't be called either.
+    fn list(caller: Caller) -> Vec<Tool>
+    /// Runs the tool `c.name`, whose arguments have passed its schema. The model reads the message
+    /// of a refusal under 500, such as `groot.api.not_found("Todo not found")`.
+    fn call(mut c: Call) -> Reply fails { http.Answered }
+}
+
+pub layer Tools.None: Tools {
+    fn list(_caller: Caller) -> Vec<Tool> { [] }
+    fn call(mut c: Call) -> Reply fails { http.Answered } { fail no_tool(c.name) }
+}
+
+pub fn no_tool(name: str) -> http.Answered { groot.api.not_found("Tool $name not found") }
+
+/// A tool as clients see it.
+pub struct Tool {
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub hints: Option<Hints>,
+    priv input: std.json.Value,
+    priv output: Option<std.json.Value>,
+}
+
+/// What a client may tell its user about a tool before running it.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Hints {
+    /// It changes nothing.
+    @std.Json(omit_empty) pub read_only_hint: Option<bool> = .None,
+    /// It may delete or overwrite something.
+    @std.Json(omit_empty) pub destructive_hint: Option<bool> = .None,
+    /// Doing it twice is the same as doing it once.
+    @std.Json(omit_empty) pub idempotent_hint: Option<bool> = .None,
+    /// It reaches outside the app.
+    @std.Json(omit_empty) pub open_world_hint: Option<bool> = .None,
+}
+
+priv const DRAFT: str = "https://json-schema.org/draft/2020-12/schema"
+
+/// A tool without arguments.
+pub fn Tool.new(name: str, title: str, description: str) -> Tool {
+    let input = object([("type", text("object")), ("$$schema", text(DRAFT)), ("properties", object([]))])
+    Tool { name: name.clone(), title: title.clone(), description: description.clone(), hints: .None, input, output: .None }
+}
+
+/// The tool takes a `T`: its fields are the arguments and their doc comments the descriptions.
+pub fn Tool.takes<T: std.JsonSchema>(move t: Tool) -> Tool {
+    Tool { input: schema_document(T.json_schema(), false), ..t }
+}
+
+/// The tool takes what a JSON Schema written by hand says, for what a type can't express.
+pub fn Tool.takes_schema(move t: Tool, json: str) -> Tool { Tool { input: parse_json(json) ?? .Null, ..t } }
+
+/// The tool answers with a `T`, sent as structured content. An answer that isn't one is refused.
+pub fn Tool.gives<T: std.JsonSchema>(move t: Tool) -> Tool {
+    Tool { output: .Some(schema_document(T.json_schema(), true)), ..t }
+}
+
+/// Tightens one argument with a JSON Schema keyword: `.rule("title", "minLength", "1")`.
+/// See [[validate]] for the keywords that are checked.
+pub fn Tool.rule(move t: Tool, argument: str, keyword: str, json: str) -> Tool {
+    let fields = t.input.get("properties") ?? return t
+    let field = fields.get(argument) ?? return t
+    let input = with_key(t.input, "properties", with_key(fields, argument, tightened(field, keyword, parse_json(json) ?? .Null)))
+    Tool { input, ..t }
+}
+
+pub fn Tool.hint(move t: Tool, hints: Hints) -> Tool { Tool { hints: .Some(hints), ..t } }
+
+/// `schema` with one more keyword, its description kept last.
+priv fn tightened(schema: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if schema is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != key && keys.get(i) != "description" { out.push(keys.get(i), values.get(i)) } }
+    }
+    out.push(key, value)
+    if schema.get_view("description") is .Some(d) { out.push("description", d) }
+    out.finish()
+}
+
+/// `schema` with `key` put right behind its `type`.
+priv fn after_type(schema: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if schema is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key { continue }
+            out.push(keys.get(i), values.get(i))
+            if keys.get(i) == "type" { out.push(key, value) }
+        }
+    }
+    out.finish()
+}
+
+/// A derived schema as a tool lists it. What a tool answers names every key it may have.
+priv fn schema_document(schema: std.json.Value, is_output: bool) -> std.json.Value {
+    if !is_output { return after_type(as_js(schema.clone()), "$$schema", text(DRAFT)) }
+    let out = std.json.object()
+    out.push("$$schema", text(DRAFT))
+    if closed(as_js(schema.clone())) is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+    }
+    out.finish()
+}
+
+/// `schema` with `additionalProperties: false` on every object in it that names its properties.
+priv fn closed(schema: std.json.Value) -> std.json.Value {
+    match schema {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(closed(items.get(i))) }
+            .List { items: out }
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys.get(i), closed(values.get(i))) }
+            let v = out.finish()
+            if str_at(v, "type") == .Some("object") && has(v, "properties") && !has(v, "additionalProperties") {
+                with_key(v, "additionalProperties", .Bool { value: false })
+            } else { v }
+        },
+        _ => schema.clone(),
+    }
+}
+
+/// One call of a tool.
+pub struct Call {
+    pub name: str,
+    pub caller: Caller,
+    priv arguments: std.json.Value,
+    priv notes: Vec<std.json.Value>,
+}
+
+/// The arguments as a `T`.
+pub fn Call.args<T: std.Json>(c: Call) -> T fails { http.Answered } {
+    std.json.decode<T>(c.arguments.encode()) catch { _ => fail groot.api.bad_request("Invalid arguments for tool ${c.name}") }
+}
+
+/// Sends the client a notification about this call, such as `notifications/progress`. It
+/// arrives with the answer: the server writes one once the tool is done.
+pub fn Call.notify<T: std.Json>(mut c: Call, method: str, params: T) {
+    c.notes.push(object([("jsonrpc", text("2.0")), ("method", text(method)), ("params", to_value(params))]))
+}
+
+/// What a tool answers.
+pub struct Reply {
+    pub content: Vec<Content>,
+    pub structured: Option<std.json.Value> = .None,
+    pub is_error: bool = false,
+}
+
+/// One block of an answer. `data` is base64.
+pub enum Content {
+    Text { text: str },
+    Image { data: str, mime_type: str },
+    Audio { data: str, mime_type: str },
+}
+
+/// Answers `x` as JSON: text for every client, and structured content when it is an object.
+pub fn Reply.of<T: std.Json>(x: T) -> Reply {
+    let v = to_value(x)
+    Reply { content: [.Text { text: v.encode() }], structured: if v.is_object() { .Some(v) } else { .None } }
+}
+
+pub fn Reply.text(message: str) -> Reply { Reply { content: [.Text { text: message.clone() }] } }
+
+/// An answer that tells the model the call failed.
+pub fn Reply.error(message: str) -> Reply { Reply { content: [.Text { text: message.clone() }], is_error: true } }
+
+priv fn block(c: Content) -> std.json.Value {
+    match c {
+        .Text { text: t } => object([("type", text("text")), ("text", text(t))]),
+        .Image { data, mime_type } => object([("type", text("image")), ("data", text(data)), ("mimeType", text(mime_type))]),
+        .Audio { data, mime_type } => object([("type", text("audio")), ("data", text(data)), ("mimeType", text(mime_type))]),
+    }
+}
+
+// What `whoami` answers.
+@derive(std.Json, std.JsonSchema)
+priv struct Identity { email: str, via: Via }
+
+priv fn whoami() -> Tool {
+    Tool.new("whoami", "Who am I", "The account this MCP connection acts as, and how it signed in.")
+        .gives<Identity>().hint(Hints { read_only_hint: .Some(true) })
+}

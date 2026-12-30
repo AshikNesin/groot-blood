@@ -22,6 +22,8 @@ pub layer groot.Background.None: groot.Background {
 /// Paths whose bodies may be as large as `max_upload_bytes`. Others take 1 MiB.
 priv const LARGE_BODIES: str = "/api/v1/storage/*path"
 priv const MAX_BODY: u64 = 1_048_576
+/// The MCP endpoint's allowance. It refuses more than 4 MiB itself, in its own format.
+priv const MAX_MCP_BODY: u64 = 4_194_304 + 65_536
 
 priv struct Job { req: http.Request, reply: std.sync.Sink<http.Outcome> }
 
@@ -47,7 +49,7 @@ priv layer Bridge(jobs: std.sync.Sink<Job>): http.WorkerHandler {
 priv const HEALTH: u32 = 1
 
 /// What the reactor does itself.
-priv layer Front(max_upload: u64, slashed: view Vec<str>): http.Exchange {
+priv layer Front(max_upload: u64, slashed: view Vec<str>, mcp_path: str): http.Exchange needs { groot.Streams } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
         let methods: Vec<http.Method> = [.Get, .Post, .Put, .Patch, .Delete, .Options]
@@ -61,7 +63,9 @@ priv layer Front(max_upload: u64, slashed: view Vec<str>): http.Exchange {
                 b.add(m, path, id, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker { max_bytes: .Some(MAX_BODY) } })?
             }
         }
+        b.add_with_plan(.Post, mcp_path, id + 1, .Worker { max_bytes: .Some(MAX_MCP_BODY) })?
     }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { groot.Streams.pull(flight.raw(), mut out) }
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(if meta.route_id == HEALTH { http.Response.json(200, Health { status: "ok" }).with_header("Cache-Control", "no-store") } else { http.Response.status(404) })
     }
@@ -74,16 +78,18 @@ priv struct Health { status: str }
 priv struct Ready { ready: bool }
 
 /// Drains the server when the process is asked to stop.
-priv layer StopOnSignal(signals: view std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+priv layer StopOnSignal(signals: view std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals, groot.Streams } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let got = std.sys.Signals.try_recv(signals) catch { _ => return .Continue }
-        if got is .Some(_) { .Stop } else { .Continue }
+        if got is .None { return .Continue }
+        groot.Streams.finish()
+        .Stop
     }
 }
 
 /// Serves the app until SIGINT or SIGTERM, then finishes the requests it has.
 pub fn run() needs {
-    http.App, groot.Conf, groot.Background, sql.Db, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    http.App, groot.Conf, groot.Background, groot.Streams, sql.Db, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.Signals, std.tasks.Tasks,
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let env = groot.Conf.env()
@@ -115,7 +121,7 @@ pub fn run() needs {
             let background = fork { groot.Background.run(stop) }
             let pump = fork { pool.run() }
             std.Log.info("listening", [.Str("url", env.origin), .Uint("port", env.port.to_u64())])
-            provide { http.WorkerLane.FromPool(pool), Front(config.max_upload_bytes, config.slashed_paths), StopOnSignal(signals) } {
+            provide { http.WorkerLane.FromPool(pool), Front(config.max_upload_bytes, config.slashed_paths, config.mcp.path.clone()), StopOnSignal(signals) } {
                 let options = http.ServeOptions { tick_ms: .Some(250), config: http.Config { max_body: config.max_upload_bytes + 65_536 } }
                 http.serve_exchange_on(listener, options) catch {
                     std.sys.IoError { kind, .. } => std.Log.error("server stopped", [.Str("error", std.text.show(kind))]),
@@ -139,10 +145,26 @@ priv fn work(jobs: std.sync.Channel<Job>) needs { http.App, groot.Conf, sql.Db, 
     loop {
         let job = jobs.recv() catch { _ => return }
         let Job { req, reply } = move job
-        let _ = reply.send(.Reply(answer(router, mut req)))
+        let _ = reply.send(outcome(answer(router, mut req)))
         reply.release()
         continue
     }
+}
+
+/// `r` as the reactor takes it: a whole answer, or the start of a stream.
+priv fn outcome(move r: http.Response) -> http.Outcome {
+    let .Some(id) = groot.stream_of(r) else { return .Reply(r) }
+    let head = http.ResponseHead.new(r.status)
+    let _ = try head.headers.append("Content-Type", r.content_type)
+    let rest = groot.api.without_header(move r, "X-Groot-Stream").headers
+    for line in std.text.split(rest, "\r\n") {
+        let own = line.clone()
+        let colon = std.text.find(own, ":") catch { _ => continue }
+        let name = own[0..colon].clone()
+        let value = std.text.trim(own[colon + 1..own.len()]).clone()
+        let _ = try head.headers.append(name, value)
+    }
+    .Pull { head, flight: http.FlightId.new(id) }
 }
 
 /// Answers one request: a request id and a log line around [[route]].
@@ -199,7 +221,7 @@ priv fn route(router: http.Router, mut req: http.Request) -> http.Response needs
     } else {
         inner(router, path, mut req)
     }
-    if open { return r.with_header("Access-Control-Allow-Origin", "*").with_header("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id") }
+    if open { return r.with_header("Access-Control-Allow-Origin", "*").with_header("Access-Control-Expose-Headers", "WWW-Authenticate, MCP-Protocol-Version") }
     if allowed { return r.with_header("Access-Control-Allow-Origin", origin).with_header("Access-Control-Allow-Credentials", "true").with_added_header("Vary", "Origin") }
     if !origin.is_empty() { return r.with_added_header("Vary", "Origin") }
     r
@@ -212,6 +234,12 @@ priv fn inner(router: http.Router, path: str, mut req: http.Request) -> http.Res
     if path == "/ready" {
         let ok = try sql"SELECT 1".scalar<i64>()
         return if ok is .Ok(_) { http.Response.json(200, Ready { ready: true }) } else { http.Response.json(503, Ready { ready: false }) }
+    }
+    if path == groot.Conf.config().mcp.path && path != "/mcp" {
+        // The route table says `/mcp`; the app may serve it at another path.
+        let at = req.rx.len().to_u32()
+        req.rx.push_str("/mcp")
+        req.head = http.RequestHead { target: std.bytes.Span { off: at, len: 4 }, path_len: 4, ..req.head }
     }
     let r = http.dispatch(router, mut req)
     let unmatched = http.unmatched_response(req) is .Some(_)
@@ -232,9 +260,9 @@ priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
 test "the reactor's own routes compile" {
     let b = http.RouterBuilder.new()
     let slashed: Vec<str> = ["/api/v1/jobs/schedule/{name}", "/api/v1/settings/{key}"]
-    provide { Front(1_000, slashed) } { http.Exchange.routes(mut b)? }
+    provide { std.sys.Clock.Test, groot.Streams.Memory, Front(1_000, slashed, "/mcp") } { http.Exchange.routes(mut b)? }
     let router = b.compile()?
-    assert router.len() == 25
+    assert router.len() == 26
     // The names in `slashed_paths` may hold a slash. Elsewhere that is refused.
     let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
     assert router.match_bytes(.Delete, b"/api/v1/jobs/schedule/a%2Fb", mut spans) is .Found { .. }
