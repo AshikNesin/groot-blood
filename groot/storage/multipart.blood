@@ -1,0 +1,113 @@
+/// `multipart/form-data`, the form a browser sends files in.
+namespace groot.storage
+
+/// One field. Its bytes are `body[start..end]` of the request, so nothing is copied.
+@derive(Eq, Show)
+pub struct Part {
+    pub name: str = "",
+    /// Set for a file. It is what the browser sent: check it before you use it.
+    pub filename: Option<str> = .None,
+    pub content_type: str = "",
+    pub start: u64,
+    pub end: u64,
+}
+
+/// The body doesn't follow the format.
+@derive(Eq, Show, Copy)
+pub struct BadForm {}
+
+priv const MAX_PARTS: u64 = 1000
+priv const MAX_PART_HEADERS: u64 = 16_384
+
+/// The `boundary` of a `multipart/form-data` content type. `None` for any other type.
+pub fn boundary_of(content_type: str) -> Option<str> {
+    let kind = std.text.ascii_lower_str(std.text.trim(content_type[0..std.text.find(content_type, ";") ?? content_type.len()]))
+    if kind != "multipart/form-data" { return .None }
+    .Some(param(content_type, "boundary") ?? "")
+}
+
+/// Parameter `name` of a header such as `form-data; name="file"; filename="a;b.txt"`.
+priv fn param(header: str, name: str) -> Option<str> {
+    let h = std.bytes.of_str(header)
+    let at = std.bytes.find_byte(h, 0, h.len(), ';')
+    while at < h.len() {
+        at += 1
+        while at < h.len() && (h[at] == ' ' || h[at] == '\t') { at += 1 }
+        let start = at
+        while at < h.len() && h[at] != '=' && h[at] != ';' { at += 1 }
+        let key = std.text.ascii_lower_str(std.text.trim(std.text.from_utf8_lossy(h[start..at])))
+        let value: Vec<u8> = []
+        if at < h.len() && h[at] == '=' {
+            at += 1
+            if at < h.len() && h[at] == '"' {
+                at += 1
+                while at < h.len() && h[at] != '"' {
+                    // `\"` is a quote. Any other backslash is itself: Windows paths have them.
+                    if h[at] == '\\' && at + 1 < h.len() && (h[at + 1] == '"' || h[at + 1] == '\\') { at += 1 }
+                    value.push(h[at])
+                    at += 1
+                }
+            } else {
+                while at < h.len() && h[at] != ';' { value.push(h[at]); at += 1 }
+            }
+            at = std.bytes.find_byte(h, at, h.len(), ';')
+        }
+        if key == name { return .Some(std.text.trim(std.text.from_utf8_lossy(value))) }
+    }
+    .None
+}
+
+/// Splits `body` into its parts.
+pub fn parse_form(body: [u8], boundary: str) -> Vec<Part> fails { BadForm } {
+    if boundary.is_empty() || boundary.len() > 200 { fail BadForm {} }
+    let mark = std.bytes.of_str("\r\n--$boundary")
+    let first = mark[2..mark.len()].to_vec()
+    // The first boundary may come after text that isn't part of the form.
+    let at: u64 = if std.bytes.starts_with(body, first) { first.len() } else {
+        let found = std.bytes.find(body, 0, body.len, mark)
+        if found == body.len { fail BadForm {} }
+        found + mark.len()
+    }
+    let parts: Vec<Part> = []
+    loop {
+        // `at` is just after a boundary: `--` ends the form, a line break starts a part.
+        if std.bytes.starts_with(body[at..body.len], "--") { return parts }
+        while at < body.len && (body[at] == ' ' || body[at] == '\t') { at += 1 }
+        if !std.bytes.starts_with(body[at..body.len], "\r\n") || parts.len() == MAX_PARTS { fail BadForm {} }
+
+        let limit = std.num.min(body.len, at + MAX_PART_HEADERS)
+        let blank = std.bytes.find(body, at, limit, "\r\n\r\n")
+        if blank == limit { fail BadForm {} }
+        let part = Part { start: blank + 4, end: blank + 4 }
+        for line in std.text.split(std.text.from_utf8_lossy(body[at..blank]), "\r\n") {
+            let colon = std.text.find(line, ":") catch { _ => continue }
+            let value = std.text.trim(line[colon + 1..line.len()])
+            match std.text.ascii_lower_str(std.text.trim(line[0..colon])) {
+                "content-disposition" => {
+                    part.name = param(value, "name") ?? ""
+                    part.filename = param(value, "filename")
+                },
+                "content-type" => { part.content_type = move value },
+                _ => {},
+            }
+        }
+
+        // An empty part's closing boundary may share the blank line's break.
+        let from = blank + 2
+        loop {
+            let end = std.bytes.find(body, from, body.len, mark)
+            if end == body.len { fail BadForm {} }
+            let after = end + mark.len()
+            // Longer text that only begins like the boundary belongs to the file.
+            if after < body.len && (body[after] == '-' || body[after] == '\r' || body[after] == ' ' || body[after] == '\t') {
+                part.end = std.num.max(end, part.start)
+                at = after
+                break
+            }
+            from = after
+            continue
+        }
+        parts.push(move part)
+        continue
+    }
+}

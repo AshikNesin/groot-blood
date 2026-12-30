@@ -17,11 +17,14 @@ pub service Kit {
 
     @http.mount(path: "/api/v1/settings")
     fn settings(mut r: http.At<groot.settings.Api.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/storage")
+    fn storage(mut r: http.At<groot.storage.Api.Http.Routes>) -> http.Response
 }
 
 pub layer Kit.Live: Kit needs {
     sql.Db, crypto.Crypto, groot.Conf, groot.ratelimit.Limiter, std.sys.Random, std.sys.Clock, std.Log,
-    groot.jobs.Handlers, groot.jobs.Wake, std.sys.Fs,
+    groot.jobs.Handlers, groot.jobs.Wake, groot.storage.Store, std.sys.Fs,
 } {
     fn auth(mut r: http.At<groot.auth.Api.Http.Routes>) -> http.Response {
         let limits = Conf.config().rate_limits
@@ -57,5 +60,15 @@ pub layer Kit.Live: Kit needs {
     fn settings(mut r: http.At<groot.settings.Api.Http.Routes>) -> http.Response {
         let _ = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
         provide { groot.settings.Api.Live } { groot.settings.Api.Http.handle(mut r) }
+    }
+
+    fn storage(mut r: http.At<groot.storage.Api.Http.Routes>) -> http.Response {
+        let _ = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        let limits = Conf.config().rate_limits
+        let head = groot.ratelimit.guard("storage", limits.storage, "Too many storage operations from this IP, please try again later.", "RATE_LIMIT_EXCEEDED", r.req) catch { http.Answered { answer } => return answer }
+        if groot.api.path_of(r.req).ends_with("/files/upload") {
+            head = groot.ratelimit.guard("upload", limits.upload, "Too many file uploads from this IP, please try again later.", "UPLOAD_RATE_LIMIT_EXCEEDED", r.req) catch { http.Answered { answer } => return answer }
+        }
+        head.stamp(provide { groot.storage.Api.Live } { groot.storage.Api.Http.handle(mut r) })
     }
 }

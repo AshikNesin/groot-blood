@@ -7,6 +7,9 @@ pub fn main() -> u8 fails { sql.Error, std.sys.IoError, http.RouteConflict, http
             groot.config.Invalid { message } => { std.sys.Stdio.eprintln("error: $message"); return 1 }
         }
         let config = app.config.configure(env)
+        let files = groot.storage.Place.from_env(env) catch {
+            groot.config.Invalid { message } => { std.sys.Stdio.eprintln("error: $message"); return 1 }
+        }
         let level = groot.logging.level(config.log_level)
         let format: log.Stderr.Format = if env.is_production() { .Json } else { .Text }
         let path = env.database_path.clone()
@@ -19,7 +22,7 @@ pub fn main() -> u8 fails { sql.Error, std.sys.IoError, http.RouteConflict, http
             std.Log.Null, log.Stderr(log.Stderr.Config { format, min_level: level }),
             http.DnsLookup, http.Client.Reactor(outbound),
             sql.sqlite.Open(path, readers: 4),
-            groot.ratelimit.Limiter.Memory,
+            groot.ratelimit.Limiter.Memory, groot.storage.Store.At(move files),
         } {
             // Wait for the disk on every commit, so a power cut can't undo an answered write.
             sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?

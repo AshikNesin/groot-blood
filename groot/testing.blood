@@ -86,5 +86,5 @@ priv layer Whole(router: view http.Router): http.App needs {
     fn handle(mut req: http.Request) -> http.Response { groot.server.answer(router, mut req) }
 }
 
-/// The kit's routes, with no jobs of its own. An app's tests provide its other layers beside it.
-pub layer Kit = { groot.Kit.Live, groot.jobs.Off }
+/// The kit's routes, with files in memory and no jobs. An app's tests provide its other layers beside it.
+pub layer Kit = { groot.Kit.Live, groot.jobs.Off, groot.storage.Store.Memory }

@@ -3,7 +3,7 @@
 #
 #   web/scripts/sync-groot.sh [path/to/groot]     (default: ../groot next to this repo)
 #
-# Copied whole, unchanged — groot-blood speaks groot's /api/v1, so
+# Copied whole, with one change (see below) — groot-blood speaks groot's /api/v1, so
 # groot's pages run on it as they are:
 #   @groot/ui           packages/ui/{src,vendor}
 #   @groot/shell        packages/shell/src (auth, passkeys, settings, MCP,
@@ -39,6 +39,13 @@ for f in "${CORE_FILES[@]}"; do
 done
 # Tests and per-package configs stay in groot.
 find "$dest" \( -name '*.test.ts' -o -name '*.test.tsx' -o -name 'tsconfig.json' \) -delete
+
+# Blood refuses a path that holds an escaped slash at its end (`/folders/docs%2F`), so the
+# folder to delete goes in the query.
+use_storage="$dest/shell/src/pages/storage/hooks/useStorage.ts"
+sed -i.bak 's#`/storage/folders/${encodeURIComponent(folderPath)}`#`/storage/folders?folderPath=${encodeURIComponent(folderPath)}`#' "$use_storage"
+rm "$use_storage.bak"
+grep -q 'folders?folderPath=' "$use_storage" || { echo "groot changed how it deletes a folder: update this script" >&2; exit 1; }
 
 rev="$(git -C "$groot" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 ver="$(node -p "require('$groot/package.json').version" 2>/dev/null || echo unknown)"

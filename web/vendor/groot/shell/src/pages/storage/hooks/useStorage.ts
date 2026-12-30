@@ -37,7 +37,7 @@ export const storageApi = {
     apiClient.post<{ folderPath: string }>("/storage/folders", { folderPath }),
   deleteFolder: (folderPath: string) =>
     apiClient.delete<{ deletedCount: number }>(
-      `/storage/folders/${encodeURIComponent(folderPath)}`,
+      `/storage/folders?folderPath=${encodeURIComponent(folderPath)}`,
     ),
   rename: (oldPath: string, newPath: string) =>
     apiClient.put<{ newPath: string }>("/storage/files/rename", { oldPath, newPath }),
