@@ -1,0 +1,77 @@
+/// The app as a Model Context Protocol server: AI clients call its tools as a signed-in user.
+///
+/// A client signs in with an API key the user made in Settings (`keys.blood`), or through OAuth
+/// (`oauth.blood`, `clients.blood`), where the user approves the app on the `/connect` page.
+/// Either way it sends `Authorization: Bearer ..` to the endpoint (`transport.blood`).
+///
+/// An app offers tools by providing [[Tools]].
+namespace groot.mcp
+
+/// The one OAuth scope: use the tools as the user.
+pub const SCOPE: str = "mcp"
+
+// What kind of secret a string is. Each is 32 random bytes behind its prefix, and only its
+// SHA-256 is stored.
+priv const API_KEY: str = "groot_sk_"
+priv const ACCESS_TOKEN: str = "groot_at_"
+priv const REFRESH_TOKEN: str = "groot_rt_"
+priv const AUTHORIZATION_CODE: str = "groot_ac_"
+priv const CLIENT_SECRET: str = "groot_cs_"
+
+/// `last_used_at` is written at most this often, so a busy key isn't a write per call.
+priv const TOUCH_MS: i64 = 60_000
+
+// How a client signed in. (`///` would become a description in the schema of `whoami`.)
+@derive(Copy, std.Json, std.JsonSchema, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Via { Oauth, ApiKey }
+
+/// Who is calling a tool.
+pub struct Caller {
+    pub user: groot.auth.User,
+    pub via: Via,
+    pub scopes: Vec<str>,
+    /// The OAuth client's id, or `api_key:<id>`.
+    pub client_id: str,
+}
+
+priv fn new_secret(prefix: str) -> str needs { std.sys.Random, std.Log } fails { http.Answered } {
+    "$prefix${groot.auth.random_token(32)?}"
+}
+
+/// The OAuth issuer: the app's public origin.
+pub fn issuer() -> str needs { groot.Conf } {
+    let origin = groot.Conf.env().origin
+    let url = std.url.parse(origin) catch { _ => return origin.clone() }
+    url.origin()
+}
+
+/// The endpoint's address, which is also the resource its tokens are for.
+pub fn resource_url() -> str needs { groot.Conf } {
+    let path = groot.Conf.config().mcp.path
+    let url = std.url.resolve("${issuer()}/", path) catch { _ => return "${issuer()}$path" }
+    url.text.clone()
+}
+
+/// Where a client finds which server signs it in (RFC 9728).
+priv fn resource_metadata_url() -> str needs { groot.Conf } {
+    let path = groot.Conf.config().mcp.path
+    "${issuer()}/.well-known/oauth-protected-resource${if path == "/" { "" } else { path }}"
+}
+
+/// Whether two addresses name one resource. A fragment and a last slash don't count.
+priv fn same_resource(a: str, b: str) -> bool { plain_resource(a) == plain_resource(b) }
+
+priv fn plain_resource(text: str) -> str {
+    let url = std.url.parse(text) catch { _ => return text.clone() }
+    let end = std.text.find(url.text, "#") ?? url.text.len()
+    let whole = url.text[0..end]
+    (std.text.strip_suffix(whole, "/") ?? whole).clone()
+}
+
+test "a resource is the same with and without its last slash" {
+    assert same_resource("https://App.example.com/mcp/", "https://app.example.com/mcp")
+    assert same_resource("https://app.example.com", "https://app.example.com/#x")
+    assert !same_resource("https://app.example.com/mcp", "https://app.example.com/other")
+    assert !same_resource("nonsense", "https://app.example.com/mcp")
+}

@@ -1,0 +1,235 @@
+/// The routes. [[Public]] is what MCP clients talk to, at the root of the site. [[Api]] is
+/// what the settings and consent pages use, behind a session.
+namespace groot.mcp
+
+/// Mounted at `/`. None of it is enveloped: OAuth and MCP fix their own formats.
+@derive(http.Api)
+pub service Public {
+    @http.get(path: "/.well-known/oauth-protected-resource")
+    fn resource() -> http.Response
+    /// The same for the endpoint's own path, which is where clients look first.
+    @http.get(path: "/.well-known/oauth-protected-resource/*path")
+    fn resource_at(path: str) -> http.Response
+    @http.get(path: "/.well-known/oauth-authorization-server")
+    fn server() -> http.Response
+
+    @http.get(path: "/oauth/authorize")
+    @http.request(req)
+    fn authorize(req: http.Request) -> http.Response
+    @http.post(path: "/oauth/token")
+    @http.request(req)
+    fn token(req: http.Request) -> http.Response
+    @http.post(path: "/oauth/revoke")
+    @http.request(req)
+    fn revoke_token(req: http.Request) -> http.Response
+    @http.post(path: "/oauth/register")
+    @http.request(req)
+    fn register_client(req: http.Request) -> http.Response
+
+    // `/mcp` stands for the path in the settings: the server points that one here.
+    @http.post(path: "/mcp")
+    @http.request(req)
+    fn post(req: http.Request) -> http.Response
+    @http.get(path: "/mcp")
+    @http.request(req)
+    fn get(req: http.Request) -> http.Response
+    @http.put(path: "/mcp")
+    @http.request(req)
+    fn put(req: http.Request) -> http.Response
+    @http.patch(path: "/mcp")
+    @http.request(req)
+    fn patch(req: http.Request) -> http.Response
+    @http.delete(path: "/mcp")
+    @http.request(req)
+    fn delete(req: http.Request) -> http.Response
+    @http.options(path: "/mcp")
+    @http.request(req)
+    fn options(req: http.Request) -> http.Response
+}
+
+pub layer Public.Live: Public needs {
+    Tools, Documents, groot.Streams, groot.Conf, groot.ratelimit.Limiter, sql.Db, std.sys.Random, std.sys.Clock, std.Log,
+} {
+    fn resource() -> http.Response { fixed(200, resource_metadata()) }
+    fn resource_at(path: str) -> http.Response {
+        if "/$path" == groot.Conf.config().mcp.path { fixed(200, resource_metadata()) } else { envelope_error(groot.api.not_found("Not found")) }
+    }
+    fn server() -> http.Response { fixed(200, server_metadata()) }
+
+    fn authorize(req: http.Request) -> http.Response { oauth(.Authorize, req) }
+    fn token(req: http.Request) -> http.Response { oauth(.Token, req) }
+    fn revoke_token(req: http.Request) -> http.Response { oauth(.Revoke, req) }
+    fn register_client(req: http.Request) -> http.Response { oauth(.Register, req) }
+
+    fn post(req: http.Request) -> http.Response { groot.api.raw(serve(req)) }
+    fn get(req: http.Request) -> http.Response { groot.api.raw(serve(req)) }
+    fn put(req: http.Request) -> http.Response { groot.api.raw(serve(req)) }
+    fn patch(req: http.Request) -> http.Response { groot.api.raw(serve(req)) }
+    fn delete(req: http.Request) -> http.Response { groot.api.raw(serve(req)) }
+    fn options(req: http.Request) -> http.Response { groot.api.raw(serve(req)) }
+}
+
+@derive(Copy)
+priv enum Step { Authorize, Token, Revoke, Register }
+
+/// Runs an OAuth route under the rate limit they share, and answers its errors in OAuth's format.
+priv fn oauth(step: Step, req: http.Request) -> http.Response needs {
+    Documents, groot.ratelimit.Limiter, groot.Conf, sql.Db, std.sys.Random, std.sys.Clock, std.Log,
+} {
+    let head = groot.ratelimit.guard("oauth", groot.Conf.config().rate_limits.oauth, "Too many requests", "RATE_LIMIT_EXCEEDED", req) catch {
+        http.Answered { answer: refusal } => return groot.api.envelope(refusal)
+    }
+    let r = run_step(step, req) catch {
+        OAuthError { code, description, status } => {
+            let a = groot.api.raw(oauth_json(status, code, description))
+            if status == 401 { a.with_header("WWW-Authenticate", "Basic realm=\"oauth\"") } else { a }
+        },
+        http.Answered { answer: refusal } => groot.api.envelope(refusal),
+    }
+    head.stamp(r)
+}
+
+priv fn run_step(step: Step, req: http.Request) -> http.Response needs {
+    Documents, groot.Conf, sql.Db, std.sys.Random, std.sys.Clock, std.Log,
+} fails { OAuthError, http.Answered } {
+    let authorization = header_of(req, "Authorization") ?? ""
+    match step {
+        .Authorize => empty(302).with_header("Location", start_authorization(form_of(utf8(req.query())))?),
+        .Token => fixed(200, to_value(exchange_token(posted(req), authorization)?)),
+        .Revoke => {
+            revoke(posted(req), authorization)?
+            groot.api.raw(empty(200))
+        },
+        .Register => {
+            if !groot.Conf.config().mcp.dynamic_client_registration { fail oauth_error("invalid_request", "Dynamic client registration is disabled") }
+            fixed(201, register(utf8(req.body_bytes()))?)
+        },
+    }
+}
+
+priv fn envelope_error(move e: http.Answered) -> http.Response {
+    let http.Answered { answer: refusal } = e
+    groot.api.envelope(refusal)
+}
+
+priv fn fixed(status: u16, v: std.json.Value) -> http.Response { groot.api.raw(json_answer(status, v)).with_header("Cache-Control", "no-store") }
+
+/// The fields a client posted: a form, or JSON.
+priv fn posted(req: http.Request) -> Form {
+    let body = utf8(req.body_bytes())
+    if (header_of(req, "Content-Type") ?? "").contains("application/json") { json_form(body) } else { form_of(body) }
+}
+
+priv fn resource_metadata() -> std.json.Value needs { groot.Conf } {
+    object([
+        ("resource", text(resource_url())),
+        ("authorization_servers", array([text(issuer())])),
+        ("scopes_supported", array([text(SCOPE)])),
+        ("bearer_methods_supported", array([text("header")])),
+        ("resource_name", text(groot.Conf.config().app_name)),
+    ])
+}
+
+/// What the OAuth server can do (RFC 8414).
+priv fn server_metadata() -> std.json.Value needs { groot.Conf } {
+    let c = groot.Conf.config().mcp
+    let at = issuer()
+    let auth_methods = array([text("none"), text("client_secret_basic"), text("client_secret_post")])
+    let o = std.json.object()
+    o.push("issuer", text(at))
+    o.push("authorization_endpoint", text("$at/oauth/authorize"))
+    o.push("token_endpoint", text("$at/oauth/token"))
+    o.push("revocation_endpoint", text("$at/oauth/revoke"))
+    if c.dynamic_client_registration { o.push("registration_endpoint", text("$at/oauth/register")) }
+    o.push("scopes_supported", array([text(SCOPE)]))
+    o.push("response_types_supported", array([text("code")]))
+    o.push("response_modes_supported", array([text("query")]))
+    o.push("grant_types_supported", array([text("authorization_code"), text("refresh_token")]))
+    o.push("code_challenge_methods_supported", array([text("S256")]))
+    o.push("token_endpoint_auth_methods_supported", auth_methods)
+    o.push("revocation_endpoint_auth_methods_supported", auth_methods)
+    o.push("client_id_metadata_document_supported", .Bool { value: c.client_id_metadata_documents })
+    o.push("authorization_response_iss_parameter_supported", yes())
+    o.finish()
+}
+
+// The account routes.
+
+@derive(std.Json)
+pub struct ServerInfo { pub url: str, pub issuer: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewKey {
+    pub name: Option<str> = .None,
+    /// Days until the key stops working. Left out: never.
+    pub expires_in_days: Option<f64> = .None,
+}
+
+@derive(std.Json)
+pub struct Decision { pub approve: Option<bool> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Redirect { pub redirect_to: str }
+
+/// `/api/v1/mcp`.
+@derive(http.Api)
+pub service Api {
+    @http.get(path: "/server")
+    fn server() -> ServerInfo
+
+    @http.get(path: "/keys")
+    fn keys() -> Vec<ApiKey> fails { http.Answered }
+    @http.post(path: "/keys", status: 201)
+    @http.body(input)
+    fn add_key(input: NewKey) -> CreatedKey fails { http.Answered }
+    @http.delete(path: "/keys/{id}")
+    fn remove_key(id: str) fails { http.Answered }
+
+    @http.get(path: "/connections")
+    fn connections() -> Vec<Connection> fails { http.Answered }
+    @http.delete(path: "/connections/{id}")
+    fn disconnect(id: str) fails { http.Answered }
+
+    @http.get(path: "/authorizations/{id}")
+    fn authorization(id: str) -> AuthorizationRequest fails { http.Answered }
+    @http.post(path: "/authorizations/{id}")
+    @http.body(input)
+    fn answer_authorization(id: str, input: Decision) -> Redirect fails { http.Answered }
+}
+
+pub layer Api.Live: Api needs { groot.auth.Caller, groot.Conf, sql.Db, std.sys.Random, std.sys.Clock, std.Log } {
+    fn server() -> ServerInfo { ServerInfo { url: resource_url(), issuer: issuer() } }
+    fn keys() -> Vec<ApiKey> fails { http.Answered } { list_keys(groot.auth.Caller.user().id)? }
+    fn add_key(input: NewKey) -> CreatedKey fails { http.Answered } {
+        let (name, days) = checked_key(input)?
+        create_key(groot.auth.Caller.user().id, name, days)?
+    }
+    fn remove_key(id: str) fails { http.Answered } { delete_key(groot.auth.Caller.user().id, groot.api.parse_id(id)?)? }
+    fn connections() -> Vec<Connection> fails { http.Answered } { list_connections(groot.auth.Caller.user().id)? }
+    fn disconnect(id: str) fails { http.Answered } { delete_connection(groot.auth.Caller.user().id, groot.api.parse_id(id)?)? }
+    fn authorization(id: str) -> AuthorizationRequest fails { http.Answered } { authorization_request(id)? }
+    fn answer_authorization(id: str, input: Decision) -> Redirect fails { http.Answered } {
+        let approve = input.approve ?? fail groot.api.invalid("approve", "Invalid input: expected boolean, received undefined")
+        Redirect { redirect_to: decide(id, groot.auth.Caller.user().id, approve)? }
+    }
+}
+
+/// The key's name, trimmed, and how many days it lasts.
+priv fn checked_key(input: NewKey) -> (str, Option<i64>) fails { http.Answered } {
+    let f = groot.api.Fields.new()
+    let name = std.text.trim(input.name ?? "").clone()
+    if input.name is .None { f.add("name", "Invalid input: expected string, received undefined") } else if name.is_empty() {
+        f.add("name", "Name is required")
+    } else if characters(name) > 100 { f.add("name", "Name is too long") }
+    let days: Option<i64> = .None
+    if input.expires_in_days is .Some(d) {
+        if std.f64.fract(d) != 0.0 { f.add("expiresInDays", "Invalid input: expected int, received number") }
+        else if d <= 0.0 { f.add("expiresInDays", "Too small: expected number to be >0") }
+        else if d > 3650.0 { f.add("expiresInDays", "Too big: expected number to be <=3650") }
+        else { days = .Some(std.f64.to_i64(d)) }
+    }
+    f.check()?
+    (name, days)
+}

@@ -1,0 +1,422 @@
+/// The endpoint's answers, byte for byte. They are what the MCP TypeScript SDK's server, which
+/// groot runs, answers to the same requests.
+namespace groot.mcp
+
+test "the current revision" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                let cases: Vec<(str, str, str, u16, str)> = [
+                    ("discover", current("server/discover"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 200,
+                        r#"{"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}},"resultType":"complete","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":1}"#),
+                    ("tools/list", "Content-Type: application/json\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list",
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 200,
+                        r#"{"result":{"tools":[{"name":"whoami","title":"Who am I","description":"The account this MCP connection acts as, and how it signed in.","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{}},"annotations":{"readOnlyHint":true},"outputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"email":{"type":"string"},"via":{"type":"string","enum":["oauth","api_key"]}},"required":["email","via"],"additionalProperties":false}},{"name":"add","description":"Add two numbers.","inputSchema":{"type":"object","properties":{"a":{"type":"integer","maximum":100},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}},{"name":"find_post","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{}}}],"resultType":"complete","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":1}"#),
+                    ("whoami", current("tools/call", "whoami"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"whoami","arguments":{}}}"#, 200,
+                        r#"{"result":{"content":[{"type":"text","text":"{\"email\":\"ada@example.com\",\"via\":\"api_key\"}"}],"structuredContent":{"email":"ada@example.com","via":"api_key"},"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":1}"#),
+                    ("add", current("tools/call", "add"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"add","arguments":{"a":2,"b":40}}}"#, 200,
+                        r#"{"result":{"content":[{"type":"text","text":"{\"sum\":42}"}],"structuredContent":{"sum":42},"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":1}"#),
+                    ("add invalid", current("tools/call", "add"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"add","arguments":{"a":101,"b":"x","c":1}}}"#, 200,
+                        r#"{"result":{"content":[{"type":"text","text":"Input validation error: Invalid arguments for tool add: a: Too big: expected number to be <=100, b: Invalid input: expected number, received string, Unrecognized key: \"c\""}],"isError":true,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":1}"#),
+                    ("add not ints", current("tools/call", "add"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"add","arguments":{"a":1.5,"b":1e300}}}"#, 200,
+                        r#"{"result":{"content":[{"type":"text","text":"Input validation error: Invalid arguments for tool add: a: Invalid input: expected int, received number, b: Too big: expected int to be <=9007199254740991"}],"isError":true,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":1}"#),
+                    ("find_post", current("tools/call", "find_post"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"find_post","arguments":{}}}"#, 200,
+                        r#"{"result":{"content":[{"type":"text","text":"Post not found"}],"isError":true,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":1}"#),
+                    ("hidden tool", current("tools/call", "admin_only"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"admin_only"}}"#, 200,
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Tool admin_only not found"}}"#),
+                    ("no name", current("tools/call"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"arguments":[1]}}"#, 200,
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Invalid tools/call request: [\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"arguments\"\n    ],\n    \"message\": \"Invalid input: expected record, received array\"\n  }\n]"}}"#),
+                    ("bad cursor", current("tools/list"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"cursor":5}}"#, 200,
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"cursor\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]"}}"#),
+                    ("ping", current("ping"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 404,
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#),
+                    ("initialize", current("initialize"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 404,
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#),
+                    ("prompts/list", current("prompts/list"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"prompts/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 404,
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#),
+                    ("resources/list", current("resources/list"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 404,
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#),
+                    ("logging/setLevel", current("logging/setLevel"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"logging/setLevel","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 404,
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#),
+                    ("x/custom", current("x/custom"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"x/custom","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 404,
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#),
+                    ("notification", current("notifications/initialized"),
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 202,
+                        ""),
+                ]
+                for (name, headers, body, status, want) in cases {
+                    assert wrong(name, call_mcp(.Post, key, headers, body), status, want) == ""
+                }
+            }
+        }
+    }
+}
+
+test "the headers of the current revision" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                let cases: Vec<(str, str, str, u16, str)> = [
+                    ("no version header", "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMcp-Method: tools/list",
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: the body envelope names protocol version 2026-07-28 but the required MCP-Protocol-Version header is absent","data":{"mismatch":{"header":"(missing)","body":"the body envelope names protocol version 2026-07-28 but the required MCP-Protocol-Version header is absent"}}},"id":1}"#),
+                    ("no method header", "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28",
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: the body names method tools/list but the required Mcp-Method header is absent","data":{"mismatch":{"header":"(missing)","body":"the body names method tools/list but the required Mcp-Method header is absent"}}},"id":1}"#),
+                    ("no name header", current("tools/call"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"whoami"}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: the body carries params.name=\"whoami\" but the required Mcp-Name header is absent","data":{"mismatch":{"header":"(missing)","body":"the body carries params.name=\"whoami\" but the required Mcp-Name header is absent"}}},"id":1}"#),
+                    ("name mismatch", current("tools/call", "add"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"whoami"}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: the body carries params.name=\"whoami\" but the Mcp-Name header names \"add\"","data":{"mismatch":{"header":"add","body":"the body carries params.name=\"whoami\" but the Mcp-Name header names \"add\""}}},"id":1}"#),
+                    ("bad base64 name", current("tools/call", "=?base64?***?="),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"whoami"}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: the Mcp-Name header carries an invalid Base64 sentinel value","data":{"mismatch":{"header":"=?base64?***?=","body":"the Mcp-Name header carries an invalid Base64 sentinel value"}}},"id":1}"#),
+                    ("base64 name", current("tools/call", "=?base64?d2hvYW1p?="),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"whoami"}}"#, 200,
+                        r#"{"result":{"content":[{"type":"text","text":"{\"email\":\"ada@example.com\",\"via\":\"api_key\"}"}],"structuredContent":{"email":"ada@example.com","via":"api_key"},"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":1}"#),
+                    ("method mismatch", current("tools/call"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: the body names method tools/list but the Mcp-Method header names tools/call","data":{"mismatch":{"header":"tools/call","body":"the body names method tools/list but the Mcp-Method header names tools/call"}}},"id":1}"#),
+                    ("version mismatch", "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\nMcp-Method: tools/list",
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: the body envelope names protocol version 2026-07-28 but the MCP-Protocol-Version header names 2025-11-25","data":{"mismatch":{"header":"2025-11-25","body":"the body envelope names protocol version 2026-07-28 but the MCP-Protocol-Version header names 2025-11-25"}}},"id":1}"#),
+                    ("unknown version", "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2027-01-01\r\nMcp-Method: tools/list",
+                        r#"{"jsonrpc":"2.0","id":"s","method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2027-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32022,"message":"Unsupported protocol version: 2027-01-01","data":{"supported":["2026-07-28"],"requested":"2027-01-01"}},"id":"s"}"#),
+                    ("envelope without capabilities", current("tools/list"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid _meta envelope for protocol revision 2026-07-28: io.modelcontextprotocol/clientCapabilities: missing","data":{"envelope":{"key":"io.modelcontextprotocol/clientCapabilities","problem":"missing"}}},"id":1}"#),
+                    ("bad log level", current("tools/list"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/logLevel":"loud"}}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid _meta envelope for protocol revision 2026-07-28: io.modelcontextprotocol/logLevel: Invalid option: expected one of \"debug\"|\"info\"|\"notice\"|\"warning\"|\"error\"|\"critical\"|\"alert\"|\"emergency\"","data":{"envelope":{"key":"io.modelcontextprotocol/logLevel","problem":"Invalid option: expected one of \"debug\"|\"info\"|\"notice\"|\"warning\"|\"error\"|\"critical\"|\"alert\"|\"emergency\""}}},"id":1}"#),
+                    ("header without envelope", current("tools/list"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params: the MCP-Protocol-Version header names protocol revision 2026-07-28, but the request is missing the required per-request envelope key(s): _meta","data":{"envelope":{"missing":["_meta"]}}},"id":1}"#),
+                    ("notification", "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28",
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, 202,
+                        ""),
+                    ("notification method mismatch", current("notifications/cancelled"),
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: the notification body names method notifications/initialized but the Mcp-Method header names notifications/cancelled","data":{"mismatch":{"header":"notifications/cancelled","body":"the notification body names method notifications/initialized but the Mcp-Method header names notifications/cancelled"}}},"id":null}"#),
+                ]
+                for (name, headers, body, status, want) in cases {
+                    assert wrong(name, call_mcp(.Post, key, headers, body), status, want) == ""
+                }
+            }
+        }
+    }
+}
+
+test "a notification turns the answer into events" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                let _ = sql"UPDATE users SET name = 'Progress'".exec()?
+                let cases: Vec<(str, str, str, u16, str)> = [
+                    ("modern progress", current("tools/call", "progress"),
+                        r#"{"jsonrpc":"2.0","id":"p","method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"progress"}}"#, 200,
+                        sse([r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":7,"progress":1,"total":2}}"#, r#"{"result":{"content":[{"type":"text","text":"done"}],"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":"p"}"#])),
+                    ("legacy progress", OLD,
+                        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"progress"}}"#, 200,
+                        sse([r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":7,"progress":1,"total":2}}"#, r#"{"result":{"content":[{"type":"text","text":"done"}]},"jsonrpc":"2.0","id":3}"#])),
+                ]
+                for (name, headers, body, status, want) in cases {
+                    assert wrong(name, call_mcp(.Post, key, headers, body), status, want) == ""
+                }
+            }
+        }
+    }
+}
+
+test "bodies that are wrong" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                let cases: Vec<(str, str, str, u16, str)> = [
+                    ("no content type", "Accept: application/json, text/event-stream",
+                        r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#, 415,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Unsupported Media Type: Content-Type must be application/json"},"id":null}"#),
+                    ("text/plain", "Content-Type: text/plain; a=application/json\r\nAccept: application/json, text/event-stream",
+                        r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#, 415,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Unsupported Media Type: Content-Type must be application/json"},"id":null}"#),
+                    ("list of types", "Content-Type: application/json; charset=utf-8, text/html\r\nAccept: application/json, text/event-stream",
+                        r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#, 415,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Unsupported Media Type: Content-Type must be application/json"},"id":null}"#),
+                    ("charset", "Content-Type: Application/JSON; charset=utf-8\r\nAccept: application/json, text/event-stream",
+                        r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#, 200,
+                        sse([r#"{"result":{},"jsonrpc":"2.0","id":5}"#])),
+                    ("bom", OLD,
+                        "\u{feff}{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}", 200,
+                        sse([r#"{"result":{},"jsonrpc":"2.0","id":5}"#])),
+                    ("bad json", OLD,
+                        "{nope", 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: Invalid JSON"},"id":null}"#),
+                    ("empty body", OLD,
+                        "", 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: Invalid JSON"},"id":null}"#),
+                    ("bad json, no accept", "Content-Type: application/json",
+                        "{nope", 406,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Not Acceptable: Client must accept both application/json and text/event-stream"},"id":null}"#),
+                    ("not json-rpc", OLD,
+                        r#"{"id":1}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Bad Request: the request body is not a valid JSON-RPC message"},"id":null}"#),
+                    ("fractional id", OLD,
+                        r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Bad Request: the request body is not a valid JSON-RPC message"},"id":1.5}"#),
+                    ("params array", OLD,
+                        r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[]}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Bad Request: the request body is not a valid JSON-RPC message"},"id":1}"#),
+                    ("empty batch", OLD,
+                        "[]", 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Bad Request: empty JSON-RPC batch"},"id":null}"#),
+                    ("invalid in batch", OLD,
+                        r#"[{"jsonrpc":"2.0","id":5,"method":"ping"},{}]"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Bad Request: JSON-RPC batch contains an invalid message"},"id":null}"#),
+                    ("modern in batch", OLD,
+                        r#"[{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}]"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Bad Request: JSON-RPC batches may not contain requests for protocol revision 2026-07-28 or later"},"id":null}"#),
+                ]
+                for (name, headers, body, status, want) in cases {
+                    assert wrong(name, call_mcp(.Post, key, headers, body), status, want) == ""
+                }
+            }
+        }
+    }
+}
+
+test "the 2025 revisions" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                let cases: Vec<(str, str, str, u16, str)> = [
+                    ("initialize", OLD,
+                        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#, 200,
+                        sse([r#"{"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"groot","version":"1.0.0"}},"jsonrpc":"2.0","id":0}"#])),
+                    ("initialize unknown", OLD,
+                        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#, 200,
+                        sse([r#"{"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"groot","version":"1.0.0"}},"jsonrpc":"2.0","id":0}"#])),
+                    ("initialize bad params", OLD,
+                        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{}}}"#, 200,
+                        sse([r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"clientInfo\",\n      \"name\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  },\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"clientInfo\",\n      \"version\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]"}}"#])),
+                    ("initialize modern header", "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28",
+                        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32020,"message":"Bad Request: the request headers and body disagree: an initialize request (legacy handshake) was sent with a modern MCP-Protocol-Version header","data":{"mismatch":{"header":"2026-07-28","body":"an initialize request (legacy handshake) was sent with a modern MCP-Protocol-Version header"}}},"id":0}"#),
+                    ("notification", OLD,
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, 202,
+                        ""),
+                    ("response", OLD,
+                        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, 202,
+                        ""),
+                    ("tools/list", OLD,
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, 200,
+                        sse([r#"{"result":{"tools":[{"name":"whoami","title":"Who am I","description":"The account this MCP connection acts as, and how it signed in.","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{}},"annotations":{"readOnlyHint":true},"outputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"email":{"type":"string"},"via":{"type":"string","enum":["oauth","api_key"]}},"required":["email","via"],"additionalProperties":false}},{"name":"add","description":"Add two numbers.","inputSchema":{"type":"object","properties":{"a":{"type":"integer","maximum":100},"b":{"type":"integer"}},"required":["a","b"],"additionalProperties":false}},{"name":"find_post","inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{}}}]},"jsonrpc":"2.0","id":2}"#])),
+                    ("whoami", OLD,
+                        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"whoami","arguments":{}}}"#, 200,
+                        sse([r#"{"result":{"content":[{"type":"text","text":"{\"email\":\"ada@example.com\",\"via\":\"api_key\"}"}],"structuredContent":{"email":"ada@example.com","via":"api_key"}},"jsonrpc":"2.0","id":3}"#])),
+                    ("add invalid", OLD,
+                        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"add","arguments":{"a":101,"b":"x","c":1}}}"#, 200,
+                        sse([r#"{"result":{"content":[{"type":"text","text":"Input validation error: Invalid arguments for tool add: a: Too big: expected number to be <=100, b: Invalid input: expected number, received string, Unrecognized key: \"c\""}],"isError":true},"jsonrpc":"2.0","id":5}"#])),
+                    ("bad task", OLD,
+                        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"find_post","task":{"ttl":"x"}}}"#, 200,
+                        sse([r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"Invalid tools/call request: [\n  {\n    \"expected\": \"number\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"task\",\n      \"ttl\"\n    ],\n    \"message\": \"Invalid input: expected number, received string\"\n  }\n]"}}"#])),
+                    ("server/discover", OLD,
+                        r#"{"jsonrpc":"2.0","id":4,"method":"server/discover"}"#, 200,
+                        sse([r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found"}}"#])),
+                    ("prompts/list", OLD,
+                        r#"{"jsonrpc":"2.0","id":4,"method":"prompts/list"}"#, 200,
+                        sse([r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found"}}"#])),
+                    ("logging/setLevel", OLD,
+                        r#"{"jsonrpc":"2.0","id":4,"method":"logging/setLevel"}"#, 200,
+                        sse([r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found"}}"#])),
+                    ("subscriptions/listen", OLD,
+                        r#"{"jsonrpc":"2.0","id":4,"method":"subscriptions/listen"}"#, 200,
+                        sse([r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found"}}"#])),
+                    ("batch", OLD,
+                        r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"resources/list"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"find_post"}}]"#, 200,
+                        sse([r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}"#, r#"{"result":{},"jsonrpc":"2.0","id":1}"#, r#"{"result":{"content":[{"type":"text","text":"Post not found"}],"isError":true},"jsonrpc":"2.0","id":3}"#])),
+                    ("batch with initialize", OLD,
+                        r#"[{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}},{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request: Only one initialization request is allowed"},"id":null}"#),
+                    ("bad version header", "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-01-01",
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: Unsupported protocol version: 2025-01-01 (supported versions: 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05, 2024-10-07)"},"id":null}"#),
+                    ("accept", "Content-Type: application/json\r\nAccept: */*",
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, 406,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Not Acceptable: Client must accept both application/json and text/event-stream"},"id":null}"#),
+                ]
+                for (name, headers, body, status, want) in cases {
+                    assert wrong(name, call_mcp(.Post, key, headers, body), status, want) == ""
+                }
+            }
+        }
+    }
+}
+
+test "an endpoint without the 2025 revisions" {
+    provide { TestHost } {
+        provide { TestConf(.ModernOnly), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                let cases: Vec<(str, str, str, u16, str)> = [
+                    ("initialize", OLD,
+                        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32022,"message":"Unsupported protocol version: 2025-06-18","data":{"supported":["2026-07-28"],"requested":"2025-06-18"}},"id":0}"#),
+                    ("initialize without version", OLD,
+                        r#"{"jsonrpc":"2.0","id":0,"method":"initialize"}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32022,"message":"Unsupported protocol version: the request did not name a protocol version","data":{"supported":["2026-07-28"]}},"id":0}"#),
+                    ("versioned request", "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18",
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32022,"message":"Unsupported protocol version: 2025-06-18","data":{"supported":["2026-07-28"],"requested":"2025-06-18"}},"id":2}"#),
+                    ("unversioned request", OLD,
+                        r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32022,"message":"Unsupported protocol version: the request did not name a protocol version","data":{"supported":["2026-07-28"]}},"id":"p"}"#),
+                    ("batch", OLD,
+                        r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Bad Request: JSON-RPC batches are not supported by this endpoint"},"id":null}"#),
+                    ("response", OLD,
+                        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Bad Request: JSON-RPC responses cannot be posted to this endpoint"},"id":null}"#),
+                    ("notification", OLD,
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, 202,
+                        ""),
+                    ("bad json", OLD,
+                        "{nope", 400,
+                        r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: the request body is not valid JSON"},"id":null}"#),
+                    ("discover", current("server/discover"),
+                        r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#, 200,
+                        r#"{"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}},"resultType":"complete","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}},"jsonrpc":"2.0","id":1}"#),
+                ]
+                for (name, headers, body, status, want) in cases {
+                    assert wrong(name, call_mcp(.Post, key, headers, body), status, want) == ""
+                }
+            }
+        }
+    }
+}
+
+priv fn listen_with(key: str, id: str, filter: str) -> groot.testing.Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let meta = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"subscriptions/listen\",\"params\":{$meta,\"notifications\":$filter}}"
+    call_mcp(.Post, key, current("subscriptions/listen"), body)
+}
+
+priv fn read_stream(id: u64) -> str needs { groot.Streams } {
+    let out = std.bytes.Bytes.new()
+    let _ = groot.Streams.pull(id, mut out)
+    out.to_str() ?? "?"
+}
+
+test "a body may be 4 MiB, and only POST is served" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                let large = r#"{"jsonrpc":"2.0","id":5,"method":"ping","params":{"x":""#
+                assert wrong("too large", call_mcp(.Post, key, OLD, "$large${"a".repeat(MAX_BODY)}\"}}"), 413,
+                    r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Payload Too Large: Request body must not exceed 4194304 bytes"},"id":null}"#) == ""
+                assert wrong("large", call_mcp(.Post, key, OLD, "$large${"a".repeat(3_000_000)}\"}}"), 200, sse([r#"{"result":{},"jsonrpc":"2.0","id":5}"#])) == ""
+                for method in [http.Method.Get, http.Method.Put, http.Method.Delete] {
+                    let r = call_mcp(method, key, "", "")
+                    assert r.header("Allow") == .Some("POST")
+                    assert wrong("method", r, 405, r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Method not allowed."},"id":null}"#) == ""
+                }
+                assert call_mcp(.Options, key, "", "").status == 204
+                let many = "[${r#"{"jsonrpc":"2.0","method":"notifications/initialized"},"#.repeat(100)}${r#"{"jsonrpc":"2.0","method":"notifications/initialized"}]"#}"
+                assert wrong("batch of 101", call_mcp(.Post, key, OLD, many), 400,
+                    r#"{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request: Batch must not exceed 100 messages"},"id":null}"#) == ""
+            }
+        }
+    }
+}
+
+test "browsers on other sites are refused" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                let ping = r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#
+                assert wrong("other", call_mcp(.Post, key, "$OLD\r\nOrigin: https://evil.example.com", ping), 403, r#"{"error":"forbidden","error_description":"Origin not allowed"}"#) == ""
+                let r = call_mcp(.Post, key, "$OLD\r\nOrigin: https://app.example.com", ping)
+                assert r.status == 200
+                assert r.header("Access-Control-Expose-Headers") == .Some("WWW-Authenticate, MCP-Protocol-Version")
+            }
+        }
+    }
+}
+
+test "a stream says when the tools change" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                let r = listen_with(key, "1", r#"{"toolsListChanged":true,"promptsListChanged":true}"#)
+                assert r.raw.content_type == "text/event-stream"
+                let id = groot.stream_of(r.raw).get()?
+                assert read_stream(id) == sse([r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{"toolsListChanged":true},"_meta":{"io.modelcontextprotocol/subscriptionId":1}}}"#])
+                assert read_stream(id) == ""
+                tools_changed()
+                assert read_stream(id) == sse([r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1}}}"#])
+                groot.Streams.finish()
+                assert read_stream(id) == sse([r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":1,"io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}}}"#])
+
+                assert wrong("nothing to say", listen_with(key, "\"L\"", "{}"), 200, sse([
+                    r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{},"_meta":{"io.modelcontextprotocol/subscriptionId":"L"}}}"#,
+                    r#"{"jsonrpc":"2.0","id":"L","result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":"L","io.modelcontextprotocol/serverInfo":{"name":"groot","version":"1.0.0"}}}}"#,
+                ])) == ""
+                assert wrong("bad filter", listen_with(key, "\"L\"", r#"{"toolsListChanged":"yes"}"#), 200,
+                    r#"{"jsonrpc":"2.0","error":{"code":-32602,"message":"Invalid params: 'notifications' is required and must be a valid SubscriptionFilter"},"id":"L"}"#) == ""
+                for _ in 0..groot.MAX_STREAMS { let _ = groot.Streams.open("other", "", "") }
+                assert wrong("limit", listen_with(key, "2", r#"{"toolsListChanged":true}"#), 200, r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Subscription limit reached"},"id":2}"#) == ""
+            }
+        }
+    }
+}
+
+test "what a stranger sends never stops the server" {
+    provide { TestHost } {
+        provide { TestConf(.Plain), TestState } {
+            provide { TestTools, Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let key = start_with_key()?
+                for body in [
+                    "[".repeat(200_000), "{\"a\":".repeat(100_000), "null", "0", "\"\"", "[null]", "[[]]", "\u{feff}", "\u{0}",
+                    r#"{"jsonrpc":"2.0","id":99999999999999999999999999,"method":"ping"}"#, r#"{"jsonrpc":"2.0","id":1e999,"method":"ping"}"#,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add","arguments":{"a":-1e999,"b":-9223372036854775809}}}"#,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add","arguments":{"a":"\ud800","b":{"":[]}}}}"#,
+                    r#"{"jsonrpc":"2.0","id":"\ud800","method":"tools/call","params":{"_meta":null,"name":""}}"#,
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":[],"capabilities":5}}"#,
+                ] {
+                    for headers in [OLD, current("tools/call", "=?base64??="), current("ping", "=?base64?=")] {
+                        let r = call_mcp(.Post, key, headers, body)
+                        assert r.status == 200 || r.status == 400
+                    }
+                }
+                for header in ["Bearer", "Bearer ", "é", "Bearér x", "bearer groot_sk_", "Bearer groot_at_é", "Basic x"] {
+                    assert groot.testing.call(.Post, "/mcp", "$OLD\r\nAuthorization: $header", "{}").status == 401
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,192 @@
+/// Checks a tool's arguments against its JSON Schema, with the messages Zod gives: groot's tools
+/// are Zod schemas, and a model reads the same words from both servers.
+namespace groot.mcp
+
+/// What is wrong with one value. `path` leads to it: `["items", "0", "id"]`.
+@derive(Eq, Show)
+pub struct Issue { pub path: Vec<str>, pub message: str, priv expected: str = "" }
+
+priv const MAX_SAFE: f64 = 9007199254740991.0
+
+/// Everything `schema` finds wrong with `v`. It knows: type, properties, required,
+/// additionalProperties, enum, const, items, minimum, maximum, exclusiveMinimum,
+/// exclusiveMaximum, multipleOf, minLength, maxLength, pattern, minItems, maxItems, anyOf, oneOf.
+pub fn validate(v: std.json.Value, schema: std.json.Value) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    check(.Some(v), schema, [], mut out)
+    out
+}
+
+/// The issues on one line: `title: Required, done: Invalid input`.
+pub fn join_issues(issues: Vec<Issue>) -> str {
+    std.text.join(issues.map { i => if i.path.is_empty() { i.message.clone() } else { "${std.text.join(i.path, ".")}: ${i.message}" } }, ", ")
+}
+
+priv fn issue(path: Vec<str>, message: str) -> Issue { Issue { path: path.clone(), message: message.clone() } }
+
+/// Zod's `invalid_type`.
+priv fn wrong_type(expected: str, v: Option<view std.json.Value>, path: Vec<str>) -> Issue {
+    Issue { path: path.clone(), message: "Invalid input: expected $expected, received ${type_name(v)}", expected: expected.clone() }
+}
+
+priv fn below(path: Vec<str>, key: str) -> Vec<str> {
+    let p = path.clone()
+    p.push(key.clone())
+    p
+}
+
+/// One schema node. `v` is `None` for a property that isn't there.
+priv fn check(v: Option<view std.json.Value>, schema: std.json.Value, path: Vec<str>, mut out: Vec<Issue>) {
+    if schema.get_view("enum") is .Some(.List { items }) {
+        if !holds(items, v) { out.push(issue(path, enum_message(items))) }
+        return
+    }
+    if schema.get_view("const") is .Some(c) {
+        if !same(c, v) { out.push(issue(path, "Invalid input: expected ${c.encode()}")) }
+        return
+    }
+    for key in ["anyOf", "oneOf"] {
+        let .Some(.List { items }) = schema.get_view(key) else { continue }
+        if items.len() == 0 { continue }
+        let matched: u64 = 0
+        for i in 0..items.len() {
+            let found: Vec<Issue> = []
+            check(v, items.get(i), path, mut found)
+            if v is .Some(_) && found.is_empty() { matched += 1 }
+        }
+        if matched == 0 || (key == "oneOf" && matched > 1) { out.push(issue(path, "Invalid input")); return }
+    }
+    let types = types_of(schema)
+    if types.is_empty() {
+        if v is .Some(x) { check_value(x, "", schema, path, mut out) }
+        return
+    }
+    if types.len() == 2 && types.contains("null") {
+        // `T` or null: null passes, anything else is checked as `T`.
+        if v is .Some(.Null) { return }
+        types.retain { t => t != "null" }
+    }
+    if types.len() == 1 {
+        let t = types[0].clone()
+        let base = if t == "integer" { "number" } else { t.clone() }
+        if type_name(v) != base { out.push(wrong_type(base, v, path)); return }
+        if v is .Some(x) { check_value(x, t, schema, path, mut out) }
+        return
+    }
+    if v is .Some(x) {
+        for t in types {
+            if type_name(v) == t || (t == "integer" && x.is_number()) { check_value(x, t, schema, path, mut out); return }
+        }
+    }
+    out.push(issue(path, "Invalid input"))
+}
+
+priv fn types_of(schema: std.json.Value) -> Vec<str> {
+    match schema.get_view("type") {
+        .Some(.Str { value }) => [value.clone()],
+        .Some(.List { items }) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { if items.get(i).as_str() is .Some(t) { out.push(t.clone()) } }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// The checks of a value whose type is right.
+priv fn check_value(v: std.json.Value, kind: str, schema: std.json.Value, path: Vec<str>, mut out: Vec<Issue>) {
+    match v {
+        .Number { value } => {
+            // One too large for a number reads as infinity.
+            let f = number(value.text) ?? std.f64.INFINITY
+            if kind == "integer" {
+                if !std.f64.is_finite(f) || std.f64.fract(f) != 0.0 { out.push(issue(path, "Invalid input: expected int, received number")); return }
+                if f > MAX_SAFE { out.push(issue(path, "Too big: expected int to be <=9007199254740991")) }
+                if f < -MAX_SAFE { out.push(issue(path, "Too small: expected int to be >=-9007199254740991")) }
+            }
+            if limit(schema, "minimum") is .Some(n) { if f < n { out.push(issue(path, "Too small: expected number to be >=${shown(n)}")) } }
+            if limit(schema, "exclusiveMinimum") is .Some(n) { if f <= n { out.push(issue(path, "Too small: expected number to be >${shown(n)}")) } }
+            if limit(schema, "maximum") is .Some(n) { if f > n { out.push(issue(path, "Too big: expected number to be <=${shown(n)}")) } }
+            if limit(schema, "exclusiveMaximum") is .Some(n) { if f >= n { out.push(issue(path, "Too big: expected number to be <${shown(n)}")) } }
+            if limit(schema, "multipleOf") is .Some(n) {
+                if n != 0.0 && std.f64.rem_euclid(f, n) != 0.0 { out.push(issue(path, "Invalid number: must be a multiple of ${shown(n)}")) }
+            }
+        },
+        .Str { value } => {
+            check_size(utf16_len(value), "string", "characters", "minLength", "maxLength", schema, path, mut out)
+            if str_at(schema, "pattern") is .Some(p) {
+                let fits = try { regex.is_match(regex.Matcher.compile(p, regex.CompileOptions {})?, value) } catch { _ => true }
+                if !fits { out.push(issue(path, "Invalid string: must match pattern /$p/")) }
+            }
+        },
+        .List { items } => {
+            if schema.get_view("items") is .Some(each) {
+                if each.is_object() { for i in 0..items.len() { check(.Some(items.get(i)), each, below(path, "$i"), mut out) } }
+            }
+            check_size(items.len(), "array", "items", "minItems", "maxItems", schema, path, mut out)
+        },
+        .Object { .. } => check_object(v, schema, path, mut out),
+        _ => {},
+    }
+}
+
+priv fn check_size(n: u64, what: str, unit: str, least: str, most: str, schema: std.json.Value, path: Vec<str>, mut out: Vec<Issue>) {
+    if limit(schema, least) is .Some(m) { if n.to_f64() < m { out.push(issue(path, "Too small: expected $what to have >=${shown(m)} $unit")) } }
+    if limit(schema, most) is .Some(m) { if n.to_f64() > m { out.push(issue(path, "Too big: expected $what to have <=${shown(m)} $unit")) } }
+}
+
+/// The schema's properties in its order, then the keys outside them.
+priv fn check_object(v: std.json.Value, schema: std.json.Value, path: Vec<str>, mut out: Vec<Issue>) {
+    let .Object { keys, values } = v else { return }
+    let known = std.Set.new<str>()
+    if schema.get_view("properties") is .Some(.Object { keys: names, values: shapes }) {
+        for i in 0..names.len() {
+            let name = names.get(i).clone()
+            let here = v.get_view(name)
+            let required = if schema.get_view("required") is .Some(.List { items }) { holds(items, .Some(text(name))) } else { false }
+            if here is .Some(_) || required { check(here, shapes.get(i), below(path, name), mut out) }
+            let _ = known.insert(name)
+        }
+    }
+    let unknown: Vec<str> = []
+    for i in 0..keys.len() {
+        if known.contains(keys.get(i)) { continue }
+        match schema.get_view("additionalProperties") {
+            .Some(.Bool { value }) => { if !value { unknown.push(std.json.encode(keys.get(i))) } },
+            .Some(each) => { if each.is_object() { check(.Some(values.get(i)), each, below(path, keys.get(i)), mut out) } },
+            .None => {},
+        }
+    }
+    if !unknown.is_empty() {
+        out.push(issue(path, "Unrecognized key${if unknown.len() == 1 { "" } else { "s" }}: ${std.text.join(unknown, ", ")}"))
+    }
+}
+
+priv fn limit(schema: std.json.Value, key: str) -> Option<f64> { schema.get_view(key)?.as_f64() }
+
+priv fn shown(n: f64) -> str { js_number(std.json.encode(n)) }
+
+/// `text`'s length in UTF-16 units, as JavaScript counts it.
+priv fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    // A character of four bytes takes two units.
+    for b in std.bytes.of_str(text) { if b < 128 || b >= 192 { n += if b >= 240 { 2 } else { 1 } } }
+    n
+}
+
+priv fn enum_message(options: buf<std.json.Value>) -> str {
+    let shown: Vec<str> = []
+    for i in 0..options.len() { shown.push(options.get(i).encode()) }
+    if shown.len() == 1 { return "Invalid input: expected ${shown[0]}" }
+    "Invalid option: expected one of ${std.text.join(shown, "|")}"
+}
+
+priv fn holds(options: buf<std.json.Value>, v: Option<view std.json.Value>) -> bool {
+    for i in 0..options.len() { if same(options.get(i), v) { return true } }
+    false
+}
+
+priv fn same(a: std.json.Value, b: Option<view std.json.Value>) -> bool {
+    let .Some(x) = b else { return false }
+    a.encode() == x.encode()
+}

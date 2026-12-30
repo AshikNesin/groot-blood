@@ -40,6 +40,10 @@ impl std.Json for Time {
     fn absent() -> Time fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "date", found: .Missing } }
 }
 
+impl std.JsonSchema for Time {
+    fn json_schema() -> std.json.Value { std.json.Value.parse("{\"type\":\"string\"}") ?? .Null }
+}
+
 impl sql.FromVal for Time {
     fn from_val(v: sql.Val) -> Time fails { sql.Error } { Time { ms: sql.FromVal.from_val(v)? } }
 }
