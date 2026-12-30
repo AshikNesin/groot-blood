@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
-import { SERVER_ROUTES, grootAliases } from "./vite.groot";
+import { SERVER_ROUTES, grootAliases, precompress } from "./vite.groot";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const outDir = path.resolve(root, "dist");
@@ -11,7 +11,7 @@ const outDir = path.resolve(root, "dist");
 const backend = process.env.APP_URL ?? "http://localhost:3000";
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), precompress()],
   resolve: {
     alias: grootAliases(root),
   },
