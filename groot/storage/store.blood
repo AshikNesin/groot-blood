@@ -1,0 +1,267 @@
+/// File storage: one contract ([[Store]]) with a layer for a local folder, for an S3 bucket and
+/// for tests, and the routes the file browser uses (`routes.blood`).
+///
+/// An object has a key such as `docs/report.pdf`: clean segments joined by `/`. A folder is
+/// only what keys have in common, so it exists while something is in it. Creating an empty one
+/// writes a `.keep` object.
+///
+/// Storage is one space shared by every signed-in user. An app with separate users must put each
+/// one's id in front of the keys itself.
+namespace groot.storage
+
+/// One stored object.
+@derive(Eq, Show)
+pub struct Object {
+    pub key: str,
+    pub size: u64,
+    pub content_type: str = OCTET_STREAM,
+    pub modified: Option<groot.time.Time> = .None,
+}
+
+/// An object with its bytes.
+pub struct File { pub object: Object, pub bytes: Vec<u8> }
+
+/// What to list.
+pub struct Listing {
+    /// Only keys that start with this.
+    pub prefix: str = "",
+    /// One folder level: the objects directly under `prefix`, and the folders below it.
+    pub folders: bool = false,
+    /// The previous page's `next`.
+    pub after: str = "",
+    /// Objects plus folders in one page, at most 1000.
+    pub limit: u64 = MAX_PAGE,
+}
+
+/// One page of a listing. `next` is empty on the last one.
+pub struct Page { pub objects: Vec<Object> = [], pub folders: Vec<str> = [], pub next: str = "" }
+
+/// Why a storage call failed.
+@derive(Eq, Show)
+pub enum Error {
+    NotFound { key: str },
+    /// The key isn't clean segments joined by `/`.
+    InvalidKey { key: str },
+    /// The object is larger than the caller can take.
+    TooLarge { limit: u64 },
+    /// Something else already has the name: a file where a folder is needed, or the reverse.
+    Blocked { message: str },
+    Failed { message: str },
+}
+
+/// The error in words, for people.
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .NotFound { key } => "File not found: $key",
+        .InvalidKey { key } => "Invalid file path: $key",
+        .TooLarge { limit } => "Larger than the ${limit / 1_048_576} MiB one request can carry",
+        .Blocked { message } | .Failed { message } => message.clone(),
+    }
+}
+
+/// The error as an answer. A failure is logged and says nothing to the client.
+pub fn Error.refusal(e: Error) -> http.Answered needs { std.Log } {
+    match e {
+        .NotFound { .. } => groot.api.not_found(e.text()),
+        .InvalidKey { .. } => groot.api.bad_request(e.text()),
+        .TooLarge { .. } => groot.api.refuse(413, "PAYLOAD_TOO_LARGE", e.text()),
+        .Blocked { .. } => groot.api.conflict(e.text()),
+        .Failed { .. } => groot.api.internal("storage: ${e.text()}"),
+    }
+}
+
+pub shareable service Store {
+    /// Creates or replaces an object.
+    fn put(key: str, bytes: [u8], content_type: str) fails { Error }
+    fn head(key: str) -> Object fails { Error }
+    /// The whole object, unless it is over `max` bytes.
+    fn get(key: str, max: u64) -> File fails { Error }
+    /// The bytes from `start` up to, not including, `end`. Both must be inside the object.
+    fn get_range(key: str, start: u64, end: u64) -> Vec<u8> fails { Error }
+    /// Deletes the objects. Missing ones are fine.
+    fn delete(keys: Vec<str>) fails { Error }
+    /// One page of keys in byte order.
+    fn list(what: Listing) -> Page fails { Error }
+    /// Makes `to` a copy of `from`, replacing it.
+    fn copy(from: str, to: str) fails { Error }
+}
+
+priv const MAX_PAGE: u64 = 1000
+priv const OCTET_STREAM: str = "application/octet-stream"
+
+/// Whether `s` can be one part of a key.
+pub fn is_segment(s: str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains("\\") && !s.contains("/") && !s.contains("\0")
+}
+
+/// Whether `key` is clean segments joined by `/`.
+pub fn valid_key(key: str) -> bool { std.text.split(key, "/").all { s => is_segment(s) } }
+
+priv fn check_key(key: str) fails { Error } {
+    if !valid_key(key) { fail .InvalidKey { key: key.clone() } }
+}
+
+/// A content type from the file name's ending.
+pub fn content_type_of(name: str) -> str {
+    let dot = std.text.rfind(name, ".") catch { _ => return OCTET_STREAM.clone() }
+    match std.text.ascii_lower_str(name[dot + 1..name.len()].clone()) {
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "txt" => "text/plain",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "html" => "text/html",
+        "xml" => "application/xml",
+        _ => OCTET_STREAM.clone(),
+    }
+}
+
+/// Where files are kept.
+pub enum Place { Folder { path: str }, Bucket { s3: S3 } }
+
+/// Reads `STORAGE_DRIVER` (`local`, the default, or `s3`) and that driver's settings.
+pub fn Place.from_env(env: groot.config.Env) -> Place fails { groot.config.Invalid } {
+    match env.var("STORAGE_DRIVER") {
+        "" | "local" => .Folder { path: env.uploads_dir.clone() },
+        "s3" => .Bucket { s3: S3.from_env(env)? },
+        _ => fail groot.config.Invalid { message: "invalid environment variables:\n  STORAGE_DRIVER: must be local or s3" },
+    }
+}
+
+/// The store the settings name.
+pub layer Store.At(move place: Place): Store needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    fn put(key: str, bytes: [u8], content_type: str) fails { Error } {
+        match place {
+            .Folder { path } => provide { Store.Local(path) } { Store.put(key, bytes, content_type)? },
+            .Bucket { s3 } => provide { Store.Bucket(s3.clone()) } { Store.put(key, bytes, content_type)? },
+        }
+    }
+    fn head(key: str) -> Object fails { Error } {
+        match place {
+            .Folder { path } => provide { Store.Local(path) } { Store.head(key)? },
+            .Bucket { s3 } => provide { Store.Bucket(s3.clone()) } { Store.head(key)? },
+        }
+    }
+    fn get(key: str, max: u64) -> File fails { Error } {
+        match place {
+            .Folder { path } => provide { Store.Local(path) } { Store.get(key, max)? },
+            .Bucket { s3 } => provide { Store.Bucket(s3.clone()) } { Store.get(key, max)? },
+        }
+    }
+    fn get_range(key: str, start: u64, end: u64) -> Vec<u8> fails { Error } {
+        match place {
+            .Folder { path } => provide { Store.Local(path) } { Store.get_range(key, start, end)? },
+            .Bucket { s3 } => provide { Store.Bucket(s3.clone()) } { Store.get_range(key, start, end)? },
+        }
+    }
+    fn delete(keys: Vec<str>) fails { Error } {
+        match place {
+            .Folder { path } => provide { Store.Local(path) } { Store.delete(keys)? },
+            .Bucket { s3 } => provide { Store.Bucket(s3.clone()) } { Store.delete(keys)? },
+        }
+    }
+    fn list(what: Listing) -> Page fails { Error } {
+        match place {
+            .Folder { path } => provide { Store.Local(path) } { Store.list(what)? },
+            .Bucket { s3 } => provide { Store.Bucket(s3.clone()) } { Store.list(what)? },
+        }
+    }
+    fn copy(from: str, to: str) fails { Error } {
+        match place {
+            .Folder { path } => provide { Store.Local(path) } { Store.copy(from, to)? },
+            .Bucket { s3 } => provide { Store.Bucket(s3.clone()) } { Store.copy(from, to)? },
+        }
+    }
+}
+
+/// Cuts one page out of `entries`: objects by key, folders ending in `/`.
+priv fn page_of(move entries: Vec<str>, what: Listing) -> (Vec<str>, str) {
+    entries.sort()
+    let limit = std.num.clamp(what.limit, 1, MAX_PAGE)
+    let page: Vec<str> = []
+    for e in move entries {
+        if !what.after.is_empty() && !(e > what.after) { continue }
+        if page.len() == limit {
+            let last = page[limit - 1].clone()
+            return (page, last)
+        }
+        page.push(move e)
+    }
+    (page, "")
+}
+
+priv struct Stored { bytes: Vec<u8>, content_type: str, modified: groot.time.Time }
+
+/// Objects in memory, for tests.
+pub layer Store.Memory: Store needs { std.sys.Clock } {
+    let objects: std.sync.Mutex<std.Map<str, Stored>> = std.sync.Mutex.new(std.Map.new<str, Stored>())
+    defer drop_objects(move objects)
+
+    fn put(key: str, bytes: [u8], content_type: str) fails { Error } {
+        check_key(key)?
+        memory_put(objects, key, bytes.to_vec(), clean_type(content_type))
+    }
+    fn head(key: str) -> Object fails { Error } { memory_get(objects, key)?.object }
+    fn get(key: str, max: u64) -> File fails { Error } {
+        let f = memory_get(objects, key)?
+        if f.object.size > max { fail .TooLarge { limit: max } }
+        f
+    }
+    fn get_range(key: str, start: u64, end: u64) -> Vec<u8> fails { Error } {
+        let f = memory_get(objects, key)?
+        if start > end || end > f.object.size { fail .Failed { message: "range outside $key" } }
+        f.bytes[start..end].to_vec()
+    }
+    fn delete(keys: Vec<str>) fails { Error } {
+        objects.with { mut all => for k in keys { let _ = all.remove(k) } }
+    }
+    fn list(what: Listing) -> Page fails { Error } {
+        let entries: Vec<str> = []
+        let keys = objects.with { mut all => all.keys() }
+        for key in keys {
+            if !key.starts_with(what.prefix) { continue }
+            let entry = key.clone()
+            if what.folders {
+                let slash = std.text.find_from(key, "/", what.prefix.len()) ?? key.len()
+                if slash < key.len() { entry = key[0..slash + 1].clone() }
+            }
+            if !entries.contains(entry) { entries.push(move entry) }
+        }
+        let (names, next) = page_of(move entries, what)
+        let page = Page { next }
+        for n in move names {
+            if n.ends_with("/") { page.folders.push(move n); continue }
+            let File { object, .. } = memory_get(objects, n)?
+            page.objects.push(object)
+        }
+        page
+    }
+    fn copy(from: str, to: str) fails { Error } {
+        check_key(to)?
+        let File { object, bytes } = memory_get(objects, from)?
+        memory_put(objects, to, bytes, object.content_type)
+    }
+}
+
+priv fn drop_objects(move m: std.sync.Mutex<std.Map<str, Stored>>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+priv fn memory_put(objects: std.sync.Mutex<std.Map<str, Stored>>, key: str, move bytes: Vec<u8>, move content_type: str) needs { std.sys.Clock } {
+    let s = Stored { bytes, content_type, modified: groot.time.Time.at(groot.time.now_ms()) }
+    objects.with { mut all => all.insert(key.clone(), s.clone()) }
+}
+
+priv fn memory_get(objects: std.sync.Mutex<std.Map<str, Stored>>, key: str) -> File fails { Error } {
+    check_key(key)?
+    let .Some(s) = objects.with { mut all => all.lookup(key) } else { fail .NotFound { key: key.clone() } }
+    File { object: Object { key: key.clone(), size: s.bytes.len(), content_type: s.content_type.clone(), modified: .Some(s.modified) }, bytes: s.bytes }
+}
+
+/// `text` when it can be a header's value, else the type of unknown bytes.
+priv fn clean_type(text: str) -> str {
+    let one = std.text.join(std.text.split_whitespace(text), " ")
+    let plain = std.bytes.of_str(one).all { b => b >= ' ' && b < 127 }
+    if one.is_empty() || one.len() > 255 || !plain { OCTET_STREAM.clone() } else { one }
+}

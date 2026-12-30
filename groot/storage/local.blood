@@ -1,0 +1,188 @@
+/// Objects as plain files in a folder.
+///
+/// Every part of a path is checked before it is used, and a symbolic link anywhere below the
+/// folder is treated as if it weren't there, so no key reaches outside. Only this app should be
+/// able to write to the folder.
+namespace groot.storage
+
+pub layer Store.Local(root: str): Store needs { std.sys.Fs } {
+    fn put(key: str, bytes: [u8], content_type: str) fails { Error } {
+        let _ = content_type
+        for _ in 0..3 {
+            let path = make_room(root, key)?
+            std.sys.Fs.write_atomic(path, bytes) catch {
+                // The last file of the folder was deleted meanwhile, and the folder with it.
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                e => fail io(key, e),
+            }
+            return
+        }
+        fail .Failed { message: "$key: its folder keeps disappearing" }
+    }
+    fn head(key: str) -> Object fails { Error } { locate(root, key)?.1 }
+    fn get(key: str, max: u64) -> File fails { Error } {
+        let (path, object) = locate(root, key)?
+        if object.size > max { fail .TooLarge { limit: max } }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max) catch { e => fail io(key, e) }
+        File { object: Object { size: bytes.len(), ..object }, bytes: bytes.into_vec() }
+    }
+    fn get_range(key: str, start: u64, end: u64) -> Vec<u8> fails { Error } {
+        let (path, _) = locate(root, key)?
+        if start > end { fail .Failed { message: "range outside $key" } }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail io(key, e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, start, end - start) catch { e => fail io(key, e) }
+    }
+    fn delete(keys: Vec<str>) fails { Error } {
+        for key in keys {
+            let found = locate(root, key) catch { Error.NotFound { .. } => continue, _ => ? }
+            std.sys.Fs.remove(found.0) catch {
+                std.sys.IoError { kind: .NotFound, .. } => {},
+                e => fail io(key, e),
+            }
+            remove_empty_parents(root, key)
+        }
+    }
+    fn list(what: Listing) -> Page fails { Error } {
+        let slash = std.text.rfind(what.prefix, "/") ?? 0
+        let folder = what.prefix[0..slash].clone()
+        if !folder.is_empty() && !valid_key(folder) { return Page {} }
+        let entries: Vec<str> = []
+        if is_real_folder(root, folder)? { gather(root, folder, what, mut entries)? }
+        let (names, next) = page_of(move entries, what)
+        let page = Page { next }
+        for n in move names {
+            if n.ends_with("/") { page.folders.push(move n); continue }
+            // One deleted since the folder was read is left out.
+            let found = locate(root, n) catch { Error.NotFound { .. } => continue, _ => ? }
+            page.objects.push(found.1)
+        }
+        page
+    }
+    fn copy(from: str, to: str) fails { Error } {
+        check_key(to)?
+        let (source, _) = locate(root, from)?
+        if from == to { return }
+        let target = make_room(root, to)?
+        let _ = std.sys.Fs.copy_file(source, target) catch { e => fail io(from, e) }
+    }
+}
+
+priv fn io(key: str, e: std.sys.IoError) -> Error {
+    match e.kind {
+        .NotFound | .NotDir => .NotFound { key: key.clone() },
+        .Other { code } if code == std.os.ENAMETOOLONG => .Blocked { message: "The name is too long: $key" },
+        _ => .Failed { message: "$key: ${std.text.show(e.kind)}" },
+    }
+}
+
+/// What stands at `path`, not following a link. `None` when nothing does.
+priv fn stat(key: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Error } {
+    .Some(std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return .None,
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ENAMETOOLONG => return .None,
+        e => fail io(key, e),
+    })
+}
+
+/// The path of an existing object, reached through real folders only.
+priv fn locate(root: str, key: str) -> (str, Object) needs { std.sys.Fs } fails { Error } {
+    check_key(key)?
+    let path = root.clone()
+    let parts = std.text.split(key, "/")
+    for i in 0..parts.len() {
+        path.push("/")
+        path.push(parts[i])
+        let .Some(s) = stat(key, path)? else { fail .NotFound { key: key.clone() } }
+        if i + 1 == parts.len() {
+            if !(s.kind is .File) { break }
+            return (path, Object { key: key.clone(), size: s.len, content_type: content_type_of(key), modified: .Some(groot.time.Time.at(s.modified.ns / 1_000_000)) })
+        }
+        if !(s.kind is .Dir) { break }
+    }
+    fail .NotFound { key: key.clone() }
+}
+
+/// Makes the folders above `key` and returns its path, ready to be written.
+priv fn make_room(root: str, key: str) -> str needs { std.sys.Fs } fails { Error } {
+    check_key(key)?
+    std.sys.Fs.make_dir_all(root) catch { e => fail io(key, e) }
+    let path = root.clone()
+    let parts = std.text.split(key, "/")
+    for i in 0..parts.len() {
+        path.push("/")
+        path.push(parts[i])
+        let found = stat(key, path)?
+        if i + 1 == parts.len() {
+            if found is .Some(s) { if s.kind is .Dir { fail .Blocked { message: "$key is a folder" } } }
+            break
+        }
+        match found {
+            .Some(s) => if !(s.kind is .Dir) { fail .Blocked { message: "${parts[i]} is not a folder" } },
+            .None => std.sys.Fs.create_dir_mode(path, 0o755) catch {
+                std.sys.IoError { kind: .Exists, .. } => {},
+                e => fail io(key, e),
+            },
+        }
+    }
+    path
+}
+
+/// A folder with nothing in it doesn't exist in an object store, so it goes with its last file.
+priv fn remove_empty_parents(root: str, key: str) needs { std.sys.Fs } {
+    let folder = key.clone()
+    loop {
+        let slash = std.text.rfind(folder, "/") catch { _ => return }
+        folder = folder[0..slash].clone()
+        // This fails when the folder isn't empty.
+        std.sys.Fs.remove("$root/$folder") catch { _ => return }
+        continue
+    }
+}
+
+priv fn is_real_folder(root: str, folder: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if folder.is_empty() { return std.sys.Fs.exists(root) catch { e => fail io("", e) } }
+    let path = root.clone()
+    for part in std.text.split(folder, "/") {
+        path.push("/")
+        path.push(part)
+        let .Some(s) = stat(folder, path)? else { return false }
+        if !(s.kind is .Dir) { return false }
+    }
+    true
+}
+
+priv fn entries_of(root: str, folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.list("$root/$folder") catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return [],
+        e => fail io(folder, e),
+    }
+}
+
+priv fn within(folder: str, name: str) -> str { if folder.is_empty() { name.clone() } else { "$folder/$name" } }
+
+/// Adds every key under `folder` that `what` asks for.
+priv fn gather(root: str, folder: str, what: Listing, mut out: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    for e in entries_of(root, folder)? {
+        if !is_segment(e.name) { continue }
+        let key = within(folder, e.name)
+        match e.kind {
+            .File => if key.starts_with(what.prefix) { out.push(move key) },
+            .Dir => {
+                let inside = "$key/"
+                if !inside.starts_with(what.prefix) && !what.prefix.starts_with(inside) { continue }
+                if !what.folders { gather(root, key, what, mut out)? } else if holds_a_file(root, key)? { out.push(move inside) }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn holds_a_file(root: str, folder: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let entries = entries_of(root, folder)?
+    if (entries.any { e => e.kind is .File && is_segment(e.name) }) { return true }
+    for e in entries {
+        if e.kind is .Dir && is_segment(e.name) { if holds_a_file(root, within(folder, e.name))? { return true } }
+    }
+    false
+}

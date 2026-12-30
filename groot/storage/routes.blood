@@ -1,0 +1,261 @@
+/// `/api/v1/storage`: the file browser's API, behind a session.
+namespace groot.storage
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DeleteFiles { pub file_paths: Option<Vec<str>> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Rename { pub old_path: Option<str> = .None, pub new_path: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Renamed { pub new_path: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewFolder { pub folder_path: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Folder { pub folder_path: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Deleted { pub deleted_count: u64 }
+
+@derive(http.Api)
+pub service Api {
+    @http.get(path: "/files")
+    @http.request(req)
+    fn files(req: http.Request) -> Vec<FileInfo> fails { http.Answered }
+
+    @http.post(path: "/files/upload")
+    @http.request(req)
+    fn upload(req: http.Request) -> Uploaded fails { http.Answered }
+
+    @http.get(path: "/files/download")
+    @http.request(req)
+    fn download(req: http.Request) -> http.Response fails { http.Answered }
+
+    @http.delete(path: "/files")
+    @http.body(input)
+    fn delete_files(input: DeleteFiles) fails { http.Answered }
+
+    @http.put(path: "/files/rename")
+    @http.body(input)
+    fn rename(input: Rename) -> Renamed fails { http.Answered }
+
+    @http.post(path: "/folders")
+    @http.body(input)
+    fn new_folder(input: NewFolder) -> Folder fails { http.Answered }
+
+    @http.get(path: "/folders/download")
+    @http.request(req)
+    fn download_folder(req: http.Request) -> http.Response fails { http.Answered }
+
+    /// The browser asks for `/folders/{path}`: `groot.server` moves the path into the query.
+    @http.delete(path: "/folders")
+    @http.request(req)
+    fn remove_folder(req: http.Request) -> Deleted fails { http.Answered }
+}
+
+priv const MISSING: str = "Invalid input: expected string, received undefined"
+
+/// Query parameter `name`, or `None` when the address doesn't have it.
+priv fn query(req: http.Request, name: str) -> Option<str> {
+    http.Form.get_cloned(http.Form.parse(std.text.from_utf8_lossy(req.query())), name)
+}
+
+priv fn check_file(mut f: groot.api.Fields, field: str, path: Option<str>) -> str {
+    let .Some(p) = path else { f.add(field, MISSING); return "" }
+    if p.is_empty() { f.add(field, "File path is required") }
+    if !valid_key(p) { f.add(field, "Invalid file path") }
+    p.clone()
+}
+
+priv fn check_folder(mut f: groot.api.Fields, field: str, path: Option<str>, required: bool) -> str {
+    let .Some(raw) = path else {
+        if required { f.add(field, MISSING) }
+        return ""
+    }
+    let .Some(folder) = folder_of(raw) else { f.add(field, "Invalid folder path"); return "" }
+    if required && folder.is_empty() { f.add(field, "Folder path is required") }
+    folder
+}
+
+pub layer Api.Live: Api needs { Store, groot.Conf, std.Log } {
+    fn files(req: http.Request) -> Vec<FileInfo> fails { http.Answered } {
+        let f = groot.api.Fields.new()
+        let folder = check_folder(mut f, "folder", query(req, "folder"), false)
+        f.check()?
+        list_files(folder) catch { e => fail e.refusal() }
+    }
+
+    fn upload(req: http.Request) -> Uploaded fails { http.Answered } { store_form(req)? }
+
+    fn download(req: http.Request) -> http.Response fails { http.Answered } {
+        let f = groot.api.Fields.new()
+        let path = check_file(mut f, "filePath", query(req, "filePath"))
+        f.check()?
+        send_file(path, req.header("Range") ?? "", req.header("If-Range") is .Some(_))?
+    }
+
+    fn delete_files(input: DeleteFiles) fails { http.Answered } {
+        let .Some(paths) = input.file_paths else { fail groot.api.invalid("filePaths", "Invalid input: expected array, received undefined") }
+        if paths.is_empty() { fail groot.api.invalid("filePaths", "At least one file path is required") }
+        let f = groot.api.Fields.new()
+        for i in 0..paths.len() { let _ = check_file(mut f, "filePaths.$i", .Some(paths[i].clone())) }
+        f.check()?
+        Store.delete(paths) catch { e => fail e.refusal() }
+    }
+
+    fn rename(input: Rename) -> Renamed fails { http.Answered } {
+        let f = groot.api.Fields.new()
+        let from = check_file(mut f, "oldPath", input.old_path)
+        let to = check_file(mut f, "newPath", input.new_path)
+        f.check()?
+        rename_file(from, to) catch {
+            Error.NotFound { key } => fail groot.api.not_found("Source file not found: $key"),
+            e => fail e.refusal(),
+        }
+        Renamed { new_path: to }
+    }
+
+    fn new_folder(input: NewFolder) -> Folder fails { http.Answered } {
+        let f = groot.api.Fields.new()
+        let folder = check_folder(mut f, "folderPath", input.folder_path, true)
+        f.check()?
+        create_folder(folder) catch { e => fail e.refusal() }
+        Folder { folder_path: folder }
+    }
+
+    fn download_folder(req: http.Request) -> http.Response fails { http.Answered } {
+        let f = groot.api.Fields.new()
+        let folder = check_folder(mut f, "folderPath", query(req, "folderPath"), false)
+        f.check()?
+        let z = zip_folder(folder, max_answer()) catch {
+            Error.NotFound { key } => fail groot.api.not_found("Folder not found: $key"),
+            Error.Blocked { message } => fail groot.api.refuse(413, "PAYLOAD_TOO_LARGE", message),
+            e => fail e.refusal(),
+        }
+        let name = disposition_name(z.name)
+        groot.api.raw(http.Response.bytes(200, z.bytes).with_content_type("application/zip"))
+            .with_header("Content-Disposition", "attachment; $name")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Cache-Control", "no-store, no-transform")
+    }
+
+    fn remove_folder(req: http.Request) -> Deleted fails { http.Answered } {
+        let f = groot.api.Fields.new()
+        let folder = check_folder(mut f, "folderPath", query(req, "folderPath"), true)
+        f.check()?
+        Deleted { deleted_count: delete_folder(folder) catch { e => fail e.refusal() } }
+    }
+}
+
+/// The most bytes one answer may hold: any file that could be uploaded can be downloaded.
+priv fn max_answer() -> u64 needs { groot.Conf } { std.num.max(MAX_DOWNLOAD, groot.Conf.config().max_upload_bytes) }
+
+/// Stores the files of an upload form. Nothing is stored when the form has a mistake. After
+/// that, one file that fails doesn't stop the others.
+priv fn store_form(req: http.Request) -> Uploaded needs { Store, groot.Conf, std.Log } fails { http.Answered } {
+    let body = req.body_bytes()
+    if body.len > groot.Conf.config().max_upload_bytes { fail groot.api.refuse(413, "PAYLOAD_TOO_LARGE", "Payload Too Large") }
+    let content_type = req.header("Content-Type") ?? ""
+    let folder: Option<str> = .None
+    let files: Vec<Part> = []
+    let f = groot.api.Fields.new()
+    if boundary_of(content_type) is .Some(boundary) {
+        let parts = parse_form(body, boundary) catch { _ => fail bad_form() }
+        for p in move parts {
+            if p.name == "folder" && p.filename is .None { folder = .Some(std.text.from_utf8_lossy(body[p.start..p.end])) }
+            if p.name == "file" { files.push(move p) }
+        }
+    } else if std.text.ascii_lower_str(content_type).starts_with("application/x-www-form-urlencoded") {
+        let fields = http.Form.parse(std.bytes.to_str(body) catch { _ => fail bad_form() })
+        folder = http.Form.get_cloned(fields, "folder")
+        for field in fields { if field.0 == "file" { files.push(Part { name: "file", start: 0, end: 0 }) } }
+    }
+
+    if files.is_empty() { f.add("file", "No file uploaded") }
+    if files.len() > MAX_UPLOAD_FILES { f.add("file", "At most $MAX_UPLOAD_FILES files per upload") }
+    for i in 0..files.len() {
+        match files[i].filename {
+            .None => f.add("file.$i", "Input not instance of File"),
+            .Some(name) => if !is_segment(name) { f.add("file.$i", "Invalid file name") },
+        }
+    }
+    let into = check_folder(mut f, "folder", folder, false)
+    f.check()?
+
+    let done = Uploaded {}
+    for p in files {
+        let path = "$into${p.filename ?? ""}"
+        let saved: Result<(), Error> = try Store.put(path, body[p.start..p.end], p.content_type)
+        match saved {
+            .Ok(_) => done.uploaded_files.push(path),
+            .Err(e) => {
+                std.Log.warn("upload failed", [.Str("path", path), .Str("cause", e.text())])
+                done.failed_files.push(FailedUpload { file_path: path, error: if e is .Failed { .. } { "The file could not be stored" } else { e.text() } })
+            },
+        }
+    }
+    done
+}
+
+priv fn bad_form() -> http.Answered { groot.api.refuse(400, "VALIDATION_ERROR", "Invalid form body") }
+
+/// The file, or the part of it `range` (a `Range` header) asks for.
+priv fn send_file(path: str, range: str, only_if_same: bool) -> http.Response needs { Store, groot.Conf, std.Log } fails { http.Answered } {
+    let max = max_answer()
+    // The answer has no version a client could compare, so `If-Range` always gets the whole file.
+    if range.is_empty() || only_if_same {
+        let File { object, bytes } = Store.get(path, max) catch { e => fail e.refusal() }
+        return file_answer(200, object, bytes)
+    }
+    let object = Store.head(path) catch { e => fail e.refusal() }
+    match http.parse_byte_range(range, object.size) {
+        .Satisfied(r) => {
+            // A shorter piece than asked for is allowed: the client asks for the rest.
+            let end = std.num.min(r.end, r.start + max)
+            let bytes = Store.get_range(path, r.start, end) catch { e => fail e.refusal() }
+            let size = object.size
+            file_answer(206, object, bytes).with_header("Content-Range", "bytes ${r.start}-${end - 1}/$size")
+        },
+        .Unsatisfiable => {
+            let http.Answered { answer } = groot.api.refuse(416, "RANGE_NOT_SATISFIABLE", "The file has ${object.size} bytes")
+            fail http.Answered { answer: answer.with_header("Content-Range", "bytes */${object.size}") }
+        },
+        .None | .Ignore => send_file(path, "", false)?,
+    }
+}
+
+priv fn file_answer(status: u16, object: Object, move bytes: Vec<u8>) -> http.Response {
+    let kind = object.content_type.clone()
+    let how = if is_active(kind) { "attachment" } else { "inline" }
+    if std.text.ascii_lower_str(kind).starts_with("text/") && !std.text.ascii_lower_str(kind).contains("charset=") { kind.push("; charset=utf-8") }
+    let slash = std.text.rfind(object.key, "/") catch { _ => std.u64.MAX }
+    let name = if slash == std.u64.MAX { object.key.clone() } else { object.key[slash + 1..object.key.len()].clone() }
+    groot.api.raw(http.Response.bytes(status, move bytes).with_content_type(kind))
+        .with_header("Content-Disposition", "$how; ${disposition_name(name)}")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Accept-Ranges", "bytes")
+}
+
+/// Whether a browser would run code in this type (HTML, SVG, XML, JavaScript). Such a file is
+/// saved, never shown, or it would act as the signed-in user.
+pub fn is_active(content_type: str) -> bool {
+    let t = std.text.ascii_lower_str(content_type)
+    t.contains("html") || t.contains("svg") || t.contains("xml") || t.contains("javascript")
+}
+
+/// The file name part of a `Content-Disposition` header.
+priv fn disposition_name(name: str) -> str {
+    let safe = std.text.replace(std.text.replace(std.text.replace(name, "\r", ""), "\n", ""), "\"", "")
+    if (std.bytes.of_str(safe).all { b => b >= ' ' && b <= '~' }) { return "filename=\"$safe\"" }
+    let coded = ""
+    std.url.encode_component(mut coded, safe)
+    "filename=\"download\"; filename*=UTF-8''$coded"
+}

@@ -2,7 +2,7 @@ namespace app
 
 test "todos: sign in, create, change, delete" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
-        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, groot.storage.Store.Memory } {
             let _ = groot.db.migrate(app.migrations.ALL())?
             provide { groot.Kit.Live, Root.Live, Root.Http.App } {
                 let refused = groot.testing.get("/api/v1/todos")
@@ -29,7 +29,7 @@ test "todos: sign in, create, change, delete" {
 
 test "errors keep groot's shape" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
-        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, groot.storage.Store.Memory } {
             let _ = groot.db.migrate(app.migrations.ALL())?
             provide { groot.Kit.Live, Root.Live, Root.Http.App } {
                 let me = groot.testing.sign_in()?
@@ -50,7 +50,7 @@ test "errors keep groot's shape" {
 
 test "accounts: setup once, sign in, sign out" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
-        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, groot.storage.Store.Memory } {
             let _ = groot.db.migrate(app.migrations.ALL())?
             provide { groot.Kit.Live, Root.Live, Root.Http.App } {
                 assert groot.testing.get("/api/v1/auth/setup").body.contains("\"needsSetup\":true")

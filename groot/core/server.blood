@@ -111,7 +111,7 @@ pub fn run() needs {
             let background = fork { groot.Background.run(stop) }
             let pump = fork { pool.run() }
             std.Log.info("listening", [.Str("url", env.origin), .Uint("port", env.port.to_u64())])
-            provide { http.WorkerLane.FromPool(pool), Front(config.max_upload_bytes), StopOnSignal(signals) } {
+            provide { http.WorkerLane.FromPool(pool), Front(config.max_upload_bytes), StopOnSignal(signals), groot.storage.FolderAddress } {
                 let options = http.ServeOptions { tick_ms: .Some(250), config: http.Config { max_body: config.max_upload_bytes + 65_536 } }
                 http.serve_exchange_on(listener, options) catch {
                     std.sys.IoError { kind, .. } => std.Log.error("server stopped", [.Str("error", std.text.show(kind))]),

@@ -3,7 +3,7 @@
 /// ```
 /// test "todos need a session" {
 ///     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
-///         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+///         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, groot.storage.Store.Memory } {
 ///             groot.db.migrate(app.migrations.ALL())?
 ///             provide { .. the app's layers .. } {
 ///                 assert groot.testing.get("/api/v1/todos").status == 401

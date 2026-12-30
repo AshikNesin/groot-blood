@@ -1,0 +1,72 @@
+namespace groot.storage
+
+priv fn bucket(extra: Vec<(str, str)>) -> S3 fails { groot.config.Invalid } {
+    let vars: Vec<(str, str)> = [
+        ("APP_ENV", "test"), ("STORAGE_DRIVER", "s3"), ("AWS_DEFAULT_S3_BUCKET", "examplebucket"),
+        ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"), ("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+    ]
+    // A later value doesn't replace an earlier one.
+    let all = extra.clone()
+    all.append_cloned(vars)
+    S3.from_env(groot.config.Env.parse(all)?)?
+}
+
+priv fn where_is(c: S3) -> str { let (scheme, host, base) = address_of(c); "$scheme$host$base" }
+
+// The two examples of AWS's own documentation of Signature Version 4 for S3.
+test "signatures match the documented ones" {
+    let c = S3 { endpoint: "https://s3.amazonaws.com", ..bucket([])? }
+    let now = "2013-05-24T00:00:00Z"
+    let get = sign(c, Ask { method: .Get, key: "test.txt", headers: [("range", "bytes=0-9")] }, now)?
+    assert get.url == "https://examplebucket.s3.amazonaws.com/test.txt"
+    assert get.headers.get("authorization") == .Some("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+    let list = sign(c, Ask { method: .Get, query: [("prefix", "J"), ("max-keys", "2")] }, now)?
+    assert (list.headers.get("authorization") ?? "").ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+}
+
+test "settings choose the address" {
+    assert where_is(bucket([])?) == "https://examplebucket.s3.us-east-1.amazonaws.com"
+    assert where_is(bucket([("AWS_REGION", "eu-west-1"), ("AWS_S3_FORCE_PATH_STYLE", "true")])?) == "https://s3.eu-west-1.amazonaws.com/examplebucket"
+    assert where_is(bucket([("AWS_DEFAULT_S3_BUCKET", "my.files")])?) == "https://s3.us-east-1.amazonaws.com/my.files"
+    assert where_is(bucket([("AWS_ENDPOINT_URL", "http://Minio:9000/")])?) == "http://minio:9000/examplebucket"
+    assert where_is(bucket([("AWS_ENDPOINT_URL", "http://no"), ("AWS_ENDPOINT_URL_S3", "https://a.b:443/s3")])?) == "https://a.b/s3/examplebucket"
+    assert where_is(bucket([("AWS_ENDPOINT_URL_S3", "https://r2.dev"), ("AWS_S3_FORCE_PATH_STYLE", "false")])?) == "https://examplebucket.r2.dev"
+    for bad in [("AWS_SECRET_ACCESS_KEY", ""), ("AWS_DEFAULT_S3_BUCKET", "a/b"), ("AWS_ENDPOINT_URL", "minio:9000"), ("AWS_ENDPOINT_URL", "https://"), ("AWS_S3_FORCE_PATH_STYLE", "yes")] {
+        assert (try bucket([bad.clone()])) is .Err(_)
+    }
+}
+
+test "a listing" {
+    let p = listing(std.bytes.of_str(r#"<?xml version="1.0"?><ListBucketResult><EncodingType>url</EncodingType><Prefix>a</Prefix><IsTruncated>true</IsTruncated><NextContinuationToken>t+/=</NextContinuationToken><Contents><Key>a/b+c%26%2B.txt</Key><LastModified>2026-01-02T03:04:05.000Z</LastModified><Owner><ID>1</ID></Owner><Size>12</Size></Contents><Contents><Key>a/z</Key><Size>0</Size></Contents><CommonPrefixes><Prefix>a/q%2F</Prefix></CommonPrefixes></ListBucketResult>"#))?
+    assert p.next == "t+/=" && p.folders == ["a/q/"] && p.objects.len() == 2
+    assert p.objects[0].key == "a/b c&+.txt" && p.objects[0].size == 12 && p.objects[0].content_type == "text/plain"
+    assert p.objects[0].modified == .Some(groot.time.Time.parse("2026-01-02T03:04:05.000Z")?)
+    let plain = listing(std.bytes.of_str("<R><Contents><Key>a%20&amp;+b</Key></Contents></R>"))?
+    assert plain.objects[0].key == "a%20&+b" && plain.next == ""
+    for bad in ["<a><b></a>", "<", "<a", "<a>&#xFFFFFFFF;</a>", "</a>"] { let _ = try listing(std.bytes.of_str(bad)) }
+}
+
+test "answers from the bucket become errors" {
+    let routes = http.ClientStubConfig.empty()
+    provide { std.sys.Clock.Test, http.Client.Stub(routes), Store.Bucket(bucket([])?) } {
+        http.ClientStubCtrl.on_get("/gone", 404, "<Error><Code>NoSuchKey</Code></Error>")
+        http.ClientStubCtrl.on_get("/lost", 404, "<Error><Code>NoSuchBucket</Code><Message>no bucket</Message></Error>")
+        http.ClientStubCtrl.on_get("/shut", 403, "<Error><Code>AccessDenied</Code><Message>no</Message></Error>")
+        http.ClientStubCtrl.on_get("/busy", 503, "not xml <")
+        http.ClientStubCtrl.on_get("/ok", 200, "0123456789")
+        http.ClientStubCtrl.on_put("/copy", 200, "<Error><Code>InternalError</Code></Error>")
+        http.ClientStubCtrl.on_post("/", 200, "<DeleteResult><Error><Key>a</Key><Code>AccessDenied</Code></Error></DeleteResult>")
+        assert (try Store.get_range("gone", 0, 1)) == .Err(.NotFound { key: "gone" })
+        assert (try Store.get_range("lost", 0, 1)) == .Err(.Failed { message: "S3 answered 404 NoSuchBucket no bucket" })
+        assert (try Store.get_range("shut", 0, 1)) == .Err(.Failed { message: "S3 answered 403 AccessDenied no" })
+        http.ClientStubCtrl.clear_requests()
+        assert (try Store.get("busy", 10)) is .Err(.Failed { .. })
+        assert http.ClientStubCtrl.request_count() == 3
+        assert Store.get("ok", 10)?.bytes.len() == 10
+        assert (try Store.get("ok", 9)) is .Err(.TooLarge { limit: 9 })
+        // A server that ignores `Range` must not be taken for one that didn't.
+        assert (try Store.get_range("ok", 0, 10)) is .Err(.Failed { .. })
+        assert (try Store.copy("ok", "copy")) is .Err(.Failed { .. })
+        assert (try Store.delete(["a", "b"])) == .Err(.Failed { message: "S3: a was not deleted: AccessDenied" })
+    }
+}

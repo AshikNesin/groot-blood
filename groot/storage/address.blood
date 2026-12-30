@@ -1,0 +1,47 @@
+/// Makes `DELETE /api/v1/storage/folders/docs%2F` reachable.
+///
+/// The browser puts a whole folder path in one URL segment. Blood's server answers 400 to an
+/// escaped slash before any of our code runs, and offers no setting for it. So this rewrites
+/// that one address, as it is read from the socket, to `/folders?folderPath=docs%2F`.
+namespace groot.storage
+
+priv const FOLDER_DELETE: str = "DELETE /api/v1/storage/folders/"
+
+/// The network, with that address rewritten. Wrap only the server in it. It hides the real
+/// sockets, so the server waits with epoll instead of io_uring.
+pub layer FolderAddress: std.sys.Net needs { std.sys.Net } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        // The buffer is empty only when a request starts, so a body is never touched.
+        let fresh = into.len() == 0
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        if !fresh || n == 0 { return n }
+        let .Some(changed) = folder_delete(into.view_of()) else { return n }
+        into.clear()
+        into.push_bytes(changed)
+        into.len()
+    }
+    ..
+}
+
+/// `bytes`, the start of a request, with the folder moved into the query. `None` when it is
+/// any other request, or when its first line isn't complete.
+priv fn folder_delete(bytes: [u8]) -> Option<Vec<u8>> {
+    if !std.bytes.starts_with(bytes, FOLDER_DELETE) { return .None }
+    let start = FOLDER_DELETE.len()
+    let end = std.bytes.find_byte(bytes, start, bytes.len, ' ')
+    let line = std.bytes.find(bytes, start, bytes.len, "\r\n")
+    if line == bytes.len || end > line || end == start { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes("DELETE /api/v1/storage/folders?folderPath=")
+    let in_path = true
+    for b in bytes[start..end] {
+        if in_path && b == '?' { out.push('&'); in_path = false; continue }
+        // In a path `+` and `&` are themselves. In a query they aren't.
+        if in_path && b == '+' { out.push_bytes("%2B"); continue }
+        if in_path && b == '&' { out.push_bytes("%26"); continue }
+        out.push(b)
+    }
+    out.push_bytes(bytes[end..bytes.len])
+    .Some(out)
+}

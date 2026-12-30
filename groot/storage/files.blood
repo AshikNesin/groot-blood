@@ -1,0 +1,188 @@
+/// What the file browser does, on top of [[Store]].
+///
+/// Folders here end with `/`, and the empty string is the root ([[folder_of]] makes them so).
+namespace groot.storage
+
+/// Most files one upload may carry.
+pub const MAX_UPLOAD_FILES: u64 = 50
+
+/// The object that keeps an empty folder in existence.
+pub const FOLDER_MARKER: str = ".keep"
+
+/// The most bytes one answer carries. The server holds an answer in memory, so a longer file is
+/// read in pieces with `Range`.
+pub const MAX_DOWNLOAD: u64 = 268_435_456
+
+priv const MAX_ZIP_ENTRIES: u64 = 65_535
+
+/// One entry of a folder.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct FileInfo {
+    pub key: str,
+    pub name: str,
+    pub size: u64,
+    /// `null` for a folder.
+    pub last_modified: Option<groot.time.Time>,
+    pub is_directory: bool,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct FailedUpload { pub file_path: str, pub error: str }
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Uploaded { pub uploaded_files: Vec<str> = [], pub failed_files: Vec<FailedUpload> = [] }
+
+/// `raw` as a folder: slashes around it are optional. `None` when it isn't clean.
+pub fn folder_of(raw: str) -> Option<str> {
+    let path = raw.clone()
+    while path.starts_with("/") { path = path[1..path.len()].clone() }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.is_empty() { return .Some("") }
+    if valid_key(path) { .Some("$path/") } else { .None }
+}
+
+/// One folder level: folders first, then files, each by name.
+pub fn list_files(folder: str) -> Vec<FileInfo> needs { Store } fails { Error } {
+    let folders: Vec<FileInfo> = []
+    let files: Vec<FileInfo> = []
+    let after = ""
+    loop {
+        let page = Store.list(Listing { prefix: folder.clone(), folders: true, after: after.clone() })?
+        for key in page.folders {
+            let name = key[folder.len()..key.len() - 1].clone()
+            // A bucket may hold keys no path here can name, such as `a//b`.
+            if is_segment(name) { folders.push(FileInfo { key: key.clone(), name, size: 0, last_modified: .None, is_directory: true }) }
+        }
+        for o in page.objects {
+            let name = o.key[folder.len()..o.key.len()].clone()
+            if is_segment(name) { files.push(FileInfo { key: o.key.clone(), name, size: o.size, last_modified: o.modified, is_directory: false }) }
+        }
+        after = page.next.clone()
+        if after.is_empty() { break }
+        continue
+    }
+    by_name(mut folders)
+    by_name(mut files)
+    folders.append_move(move files)
+    folders
+}
+
+priv fn by_name(mut list: Vec<FileInfo>) {
+    list.sort_by { (a: FileInfo, b: FileInfo) -> std.Ordering =>
+        let order = std.text.lower(a.name).cmp(std.text.lower(b.name))
+        if order is .Equal { a.name.cmp(b.name) } else { order }
+    }
+}
+
+/// Every object under `folder`.
+priv fn all_under(folder: str) -> Vec<Object> needs { Store } fails { Error } {
+    let found: Vec<Object> = []
+    let after = ""
+    loop {
+        let page = Store.list(Listing { prefix: folder.clone(), after: after.clone() })?
+        let Page { objects, next, .. } = move page
+        found.append_move(move objects)
+        after = move next
+        if after.is_empty() { return found }
+        continue
+    }
+}
+
+/// Makes an empty folder.
+pub fn create_folder(folder: str) needs { Store } fails { Error } {
+    Store.put("$folder$FOLDER_MARKER", [], "text/plain")?
+}
+
+/// Deletes everything in `folder` and returns how many objects that was.
+pub fn delete_folder(folder: str) -> u64 needs { Store } fails { Error } {
+    let keys = all_under(folder)?.map { o => o.key.clone() }
+    if !keys.is_empty() { Store.delete(keys)? }
+    keys.len()
+}
+
+/// Moves a file, replacing what `to` was.
+pub fn rename_file(from: str, to: str) needs { Store } fails { Error } {
+    if from == to { let _ = Store.head(from)?; return }
+    Store.copy(from, to)?
+    Store.delete([from.clone()])?
+}
+
+/// A folder as a ZIP: its file name and its bytes.
+pub struct FolderZip { pub name: str, pub bytes: Vec<u8> }
+
+/// Zips `folder` without compressing, with paths that start at the folder itself. `NotFound`
+/// when it holds nothing, `TooLarge` past `max` bytes.
+pub fn zip_folder(folder: str, max: u64) -> FolderZip needs { Store } fails { Error } {
+    let parent: u64 = if folder.is_empty() { 0 } else {
+        let slash = std.text.rfind(folder[0..folder.len() - 1], "/") catch { _ => std.u64.MAX }
+        if slash == std.u64.MAX { 0 } else { slash + 1 }
+    }
+    let objects = all_under(folder)?
+    if objects.len() > MAX_ZIP_ENTRIES { fail .Blocked { message: "A ZIP holds at most $MAX_ZIP_ENTRIES entries" } }
+    let size: u64 = 0
+    for o in objects { size = std.u64.saturating_add(size, std.u64.saturating_add(o.size, 128 + 2 * o.key.len())) }
+    if size > max { fail .TooLarge { limit: max } }
+
+    let archive = zip.Archive.new()
+    let times: Vec<Option<groot.time.Time>> = []
+    for o in objects {
+        let path = o.key[parent..o.key.len()].clone()
+        // A folder is an entry that ends with `/`: a marker, or the empty objects S3's own
+        // console makes.
+        if path == FOLDER_MARKER || path.ends_with("/$FOLDER_MARKER") { path = path[0..path.len() - FOLDER_MARKER.len()].clone() }
+        if path.is_empty() || !valid_key(std.text.strip_suffix(path, "/") ?? path.clone()) || archive.find(path) is .Some(_) { continue }
+        let bytes: Vec<u8> = []
+        if !path.ends_with("/") {
+            let file = Store.get(o.key, max) catch { Error.NotFound { .. } => continue, _ => ? }
+            bytes = file.bytes
+        }
+        size = std.u64.saturating_add(size, std.u64.saturating_sub(bytes.len(), o.size))
+        if size > max { fail .TooLarge { limit: max } }
+        let entry = zip.Entry { path, method: .Stored, crc32: std.hash.crc32(bytes), uncompressed_size: bytes.len(), raw_compressed: bytes }
+        archive.put_entry(move entry) catch { e => fail .Failed { message: "zip: ${o.key}: $e" } }
+        times.push(o.modified)
+    }
+    if times.is_empty() { fail .NotFound { key: if folder.is_empty() { "/" } else { folder.clone() } } }
+    let bytes = archive.to_bytes()
+    stamp_times(mut bytes, times)
+    let name = if folder.is_empty() { "storage" } else { folder[parent..folder.len() - 1].clone() }
+    FolderZip { name: "$name.zip", bytes }
+}
+
+/// Writes each entry's time into the archive. The `zip` package gives all of them 1980.
+priv fn stamp_times(mut bytes: Vec<u8>, times: [Option<groot.time.Time>]) {
+    let len = bytes.len()
+    if len < 22 { return }
+    // The archive ends with a 22-byte record that says where its directory starts.
+    let at = le32(bytes, len - 6)
+    for t in times {
+        if at + 46 > len || le32(bytes, at) != 0x0201_4b50 { return }
+        let local = le32(bytes, at + 42)
+        if t is .Some(time) && local + 30 <= len {
+            let stamp = dos_time(time)
+            for i in 0..4 {
+                let b = ((stamp >> (8 * i.to_u32())) & 255).to_u8()
+                bytes[at + 12 + i] = b
+                bytes[local + 10 + i] = b
+            }
+        }
+        at += 46 + le16(bytes, at + 28) + le16(bytes, at + 30) + le16(bytes, at + 32)
+    }
+}
+
+priv fn le16(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+priv fn le32(b: [u8], at: u64) -> u64 { le16(b, at) | (le16(b, at + 2) << 16) }
+
+/// A ZIP's date and time in UTC: the time in the low half, the date in the high one.
+priv fn dos_time(t: groot.time.Time) -> u32 {
+    let text = t.iso()
+    let year = digits(text, 0, 4)
+    if year < 1980 || year > 2107 { return 0x0021_0000 }
+    let date = ((year - 1980) << 9) | (digits(text, 5, 7) << 5) | digits(text, 8, 10)
+    (date << 16) | (digits(text, 11, 13) << 11) | (digits(text, 14, 16) << 5) | (digits(text, 17, 19) / 2)
+}
+
+priv fn digits(text: str, from: u64, to: u64) -> u32 { (std.text.parse_u64(text[from..to]) ?? 0).to_u32() }

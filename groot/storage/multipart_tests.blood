@@ -1,0 +1,33 @@
+namespace groot.storage
+
+priv fn text_of(body: str, p: Part) -> str { body[p.start..p.end].clone() }
+
+test "a form with files and a field" {
+    let body = "preamble\r\n--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b \\\"c\\\".txt\"\r\nContent-Type: text/plain\r\n\r\nline\r\n--X\r\n--XXY not it\r\n--XX\r\ncontent-disposition: form-data; name=folder\r\n\r\ndocs/\r\n--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\n\r\n--XX--\r\nafter"
+    let parts = parse_form(std.bytes.of_str(body), "XX")?
+    assert parts.len() == 3
+    assert parts[0].filename == .Some("a;b \"c\".txt") && parts[0].content_type == "text/plain"
+    assert text_of(body, parts[0]) == "line\r\n--X\r\n--XXY not it"
+    assert parts[1].name == "folder" && parts[1].filename is .None && text_of(body, parts[1]) == "docs/"
+    assert parts[2].filename == .Some("") && text_of(body, parts[2]) == ""
+}
+
+test "the boundary comes from the content type" {
+    assert boundary_of("multipart/form-data; boundary=abc") == .Some("abc")
+    assert boundary_of("Multipart/Form-Data; charset=utf-8; Boundary=\"a b\"") == .Some("a b")
+    assert boundary_of("multipart/form-data") == .Some("")
+    assert boundary_of("application/json") is .None
+    assert boundary_of("") is .None
+}
+
+test "a broken form is refused, wherever it is cut" {
+    let whole = "--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nabc\r\n--XX--"
+    let bytes = std.bytes.of_str(whole)
+    for n in 0..bytes.len() - 1 { assert (try parse_form(bytes[0..n], "XX")) is .Err(_) }
+    assert parse_form(bytes, "XX")?.len() == 1
+    assert (try parse_form(bytes, "")) is .Err(_)
+    for odd in ["--XX", "--XX\r\n\r\n", "--XX\r\nno colon\r\n\r\n", "--XXgarbage", "\r\n--XX\r\n", "--XX\r\n\r\n\r\n--XX", "--XX-"] {
+        assert (try parse_form(std.bytes.of_str(odd), "XX")) is .Err(_)
+    }
+    for header in ["", ";", ";;;=", "a; filename", "a; filename=", "a; filename=\"", "a; filename=\"x\\", "a; =x"] { let _ = param(header, "filename") }
+}
