@@ -1,5 +1,9 @@
 /// The built React UI. Hashed assets are cached for good, a missing asset is a 404, and any
 /// other path answers `index.html` so the browser's router takes over.
+///
+/// The build stores each text asset compressed too (`app.js.br` and `app.js.gz` beside `app.js`,
+/// by `precompress` in `web/vite.groot.ts`). A browser that accepts one gets those bytes, so
+/// nothing is compressed per request; any other client gets the plain file.
 namespace groot.spa
 
 /// Answers a `GET` or `HEAD` from the UI folder (`WEB_DIST`).
@@ -11,13 +15,49 @@ pub fn answer(req: http.Request) -> http.Response needs { groot.Conf, std.sys.Fs
     if path != "/" && path != "/index.html" && !path.ends_with("/") {
         let is_asset = path.starts_with("/assets/")
         let cache = if is_asset { "public, max-age=31536000, immutable" } else { "no-cache" }
-        let hit = http.serve_file(root, path, req, http.FileOptions { cache_control: .Some(cache), index: .None, redirect_trailing_slash: false })
-        if hit.status < 400 { return hit }
+        let options = http.FileOptions { cache_control: .Some(cache), index: .None, redirect_trailing_slash: false }
+        if is_asset {
+            let accept = req.header("Accept-Encoding") ?? ""
+            for stored in STORED {
+                if !accepts(accept, stored.coding) { continue }
+                let packed = http.serve_file(root, "$path${stored.suffix}", req, options)
+                if packed.status >= 400 { continue }
+                let kind = std.mime.from_path(path) ?? "application/octet-stream"
+                return packed.with_content_type(typed(kind)).with_header("Content-Encoding", stored.coding).with_added_header("Vary", "Accept-Encoding")
+            }
+        }
+        let hit = http.serve_file(root, path, req, options)
+        if hit.status < 400 { return if is_asset { hit.with_added_header("Vary", "Accept-Encoding") } else { hit } }
         if is_asset { return http.Response.status(404) }
     }
     let page = http.serve_file(root, "/index.html", req, http.FileOptions { cache_control: .Some("no-cache") })
     if page.status < 400 { return page }
     http.Response { status: 503, content_type: "text/html; charset=utf-8", headers: "", body: .Text(NOT_BUILT.clone()) }.with_header("Cache-Control", "no-cache")
+}
+
+priv struct Stored { coding: str, suffix: str }
+
+/// The stored encodings, smallest first.
+priv const STORED: [Stored; 2] = [Stored { coding: "br", suffix: ".br" }, Stored { coding: "gzip", suffix: ".gz" }]
+
+/// Whether an `Accept-Encoding` header allows `coding` (`br;q=0` refuses it).
+priv fn accepts(header: str, coding: str) -> bool {
+    for part in header.split(",") {
+        let fields = part.split(";")
+        if fields.is_empty() { continue }
+        if !std.text.eq_ignore_ascii_case(fields[0].trim(), coding) { continue }
+        if fields.len() < 2 { return true }
+        let q = fields[1].trim()
+        return !(q == "q=0" || q == "q=0.0" || q == "q=0.00" || q == "q=0.000")
+    }
+    false
+}
+
+/// Text types say their charset, as the file server does for the plain file.
+priv fn typed(kind: str) -> str {
+    if kind.contains("charset") { return kind.clone() }
+    if kind.starts_with("text/") || kind.contains("javascript") || kind.contains("json") { return "$kind; charset=utf-8" }
+    kind.clone()
 }
 
 priv const NOT_BUILT: str = "<!doctype html><meta charset=\"utf-8\"><title>groot</title><body style=\"font:14px system-ui;margin:4rem auto;max-width:36rem;line-height:1.5\"><h1 style=\"font-size:18px\">The UI isn't built</h1><p>Run <code>make web</code>, or <code>make dev</code> for a UI that reloads as you edit. The API works regardless.</p>"

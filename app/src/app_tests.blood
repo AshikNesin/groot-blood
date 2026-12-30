@@ -77,3 +77,42 @@ test "accounts: setup once, sign in, sign out" {
         }
     }
 }
+
+test "the UI: an asset stored compressed goes to a browser that accepts it" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf.With([("WEB_DIST", "/ui")]), sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, std.sys.MemFs } {
+            let _ = groot.db.migrate(app.migrations.ALL())?
+            std.sys.Fs.make_dir_all("/ui/assets")?
+            std.sys.write_text("/ui/index.html", "<html>app</html>")?
+            std.sys.write_text("/ui/assets/app-ab1.js", "console.log(1)")?
+            std.sys.write_text("/ui/assets/app-ab1.js.br", "brotli bytes")?
+            std.sys.write_text("/ui/assets/app-ab1.js.gz", "gzip bytes")?
+            std.sys.write_text("/ui/assets/app-cd2.css", "a{}")?
+            provide { groot.testing.Kit, Root.Live, Root.Http.App } {
+                let plain = groot.testing.get("/assets/app-ab1.js")
+                assert plain.status == 200 && plain.body == "console.log(1)"
+                assert plain.header("Content-Encoding") is .None
+                let kind = plain.header("Content-Type") ?? ""
+
+                let br = groot.testing.get("/assets/app-ab1.js", "Accept-Encoding: gzip, deflate, br, zstd")
+                assert br.status == 200 && br.body == "brotli bytes"
+                assert (br.header("Content-Encoding") ?? "") == "br"
+                assert (br.header("Content-Type") ?? "") == kind
+                assert (br.header("Vary") ?? "") == "Accept-Encoding"
+                assert (br.header("Cache-Control") ?? "") == "public, max-age=31536000, immutable"
+
+                let gz = groot.testing.get("/assets/app-ab1.js", "Accept-Encoding: br;q=0, gzip")
+                assert gz.body == "gzip bytes" && (gz.header("Content-Encoding") ?? "") == "gzip"
+
+                let refused = groot.testing.get("/assets/app-ab1.js", "Accept-Encoding: gzip;q=0")
+                assert refused.body == "console.log(1)" && refused.header("Content-Encoding") is .None
+
+                let unpacked = groot.testing.get("/assets/app-cd2.css", "Accept-Encoding: gzip, br")
+                assert unpacked.body == "a{}" && unpacked.header("Content-Encoding") is .None
+
+                assert groot.testing.get("/assets/app-old.js", "Accept-Encoding: gzip, br").status == 404
+                assert groot.testing.get("/todos", "Accept-Encoding: gzip, br").body == "<html>app</html>"
+            }
+        }
+    }
+}
