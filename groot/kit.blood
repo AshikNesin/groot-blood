@@ -11,10 +11,14 @@ pub service Kit {
 
     @http.mount(path: "/api/v1/passkey")
     fn passkey(mut r: http.At<groot.passkey.Api.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/jobs")
+    fn jobs(mut r: http.At<groot.jobs.Api.Http.Routes>) -> http.Response
 }
 
 pub layer Kit.Live: Kit needs {
     sql.Db, crypto.Crypto, groot.Conf, groot.ratelimit.Limiter, std.sys.Random, std.sys.Clock, std.Log,
+    groot.jobs.Handlers, groot.jobs.Wake, std.sys.Fs,
 } {
     fn auth(mut r: http.At<groot.auth.Api.Http.Routes>) -> http.Response {
         let limits = Conf.config().rate_limits
@@ -37,5 +41,13 @@ pub layer Kit.Live: Kit needs {
     fn passkey(mut r: http.At<groot.passkey.Api.Http.Routes>) -> http.Response {
         let user = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
         provide { groot.auth.Caller.Is(move user), groot.passkey.Api.Live } { groot.passkey.Api.Http.handle(mut r) }
+    }
+
+    fn jobs(mut r: http.At<groot.jobs.Api.Http.Routes>) -> http.Response {
+        let user = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        provide { groot.auth.Caller.Is(move user) } {
+            groot.auth.require_admin() catch { http.Answered { answer } => return answer }
+            provide { groot.jobs.Api.Live } { groot.jobs.Api.Http.handle(mut r) }
+        }
     }
 }

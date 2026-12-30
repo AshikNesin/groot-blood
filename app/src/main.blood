@@ -24,7 +24,7 @@ pub fn main() -> u8 fails { sql.Error, std.sys.IoError, http.RouteConflict, http
             // Wait for the disk on every commit, so a power cut can't undo an answered write.
             sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
             let _ = groot.db.migrate(app.migrations.ALL())?
-            provide { groot.Kit.Live, Root.Live, Root.Http.App, groot.Background.None } { groot.server.run()? }
+            provide { groot.Kit.Live, Root.Live, Root.Http.App, app.todos.Jobs, groot.jobs.Wake.Live, groot.jobs.Runner } { groot.server.run()? }
         }
         0
     }

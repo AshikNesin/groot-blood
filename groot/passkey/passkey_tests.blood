@@ -64,7 +64,7 @@ test "options have the shape the browser library reads" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.Kit.Http.App } {
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 let r = post("/register/options", me, "")
                 let o = r.data<CreationOptions>()?
@@ -96,7 +96,7 @@ test "register, then sign in, with every key the authenticator makes" {
                 std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
                 provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
                     let _ = groot.db.migrate([])?
-                    provide { groot.Kit.Live, groot.Kit.Http.App } {
+                    provide { groot.testing.Kit, groot.Kit.Http.App } {
                         let me = groot.testing.sign_in()?
                         let a = soft(1, alg)
                         let made = save(a.create(sign_up_challenge(me)?), me)
@@ -140,7 +140,7 @@ test "an RS256 passkey registers and signs in" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.Kit.Http.App } {
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 let id: Vec<u8> = Vec.filled(16, 9)
                 let auth_data = std.crypto.sha256(std.bytes.of_str("localhost")).to_vec()
@@ -179,7 +179,7 @@ test "packed attestation, by the credential's key or a certificate" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.Kit.Http.App } {
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 let a = soft(1, ES256)
                 let named = post("/register/verify", me, "{\"response\":${a.create_packed(sign_up_challenge(me)?, a, "")},\"credentialName\":\"  Work laptop  \"}")
@@ -221,7 +221,7 @@ test "registrations that are refused" {
             std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
             provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
                 let _ = groot.db.migrate([])?
-                provide { groot.Kit.Live, groot.Kit.Http.App } {
+                provide { groot.testing.Kit, groot.Kit.Http.App } {
                     let me = groot.testing.sign_in()?
                     let eve = sign_in_eve()?
                     let a = soft(1, ES256)
@@ -283,7 +283,7 @@ test "sign-ins that are refused" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.Kit.Http.App } {
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 let a = soft(1, ES256)
                 assert save(a.create(sign_up_challenge(me)?), me).status == 200
@@ -333,7 +333,7 @@ test "sign-in attempts share the limit of the password form" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.Kit.Http.App } {
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
                 for _ in 0..19 { assert enter("null").status == 400 }
                 assert post("/login/options", "", "").status == 200
                 assert enter("null").code() == "RATE_LIMIT_EXCEEDED"
@@ -347,7 +347,7 @@ test "a synced passkey's counter stays at zero" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.Kit.Http.App } {
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 let a = soft(1, ES256)
                 a.step = 0
@@ -368,7 +368,7 @@ test "list, rename and delete one's own passkeys" {
     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
         provide { std.sys.Clock.Test, Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
             let _ = groot.db.migrate([])?
-            provide { groot.Kit.Live, groot.Kit.Http.App } {
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
                 let me = groot.testing.sign_in()?
                 let eve = sign_in_eve()?
                 let at = "/api/v1/passkey"

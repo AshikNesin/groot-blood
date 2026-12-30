@@ -1,0 +1,107 @@
+/// What an app writes: the code its jobs run.
+///
+/// ```
+/// pub layer Jobs: groot.jobs.Handlers needs { sql.Db, std.sys.Clock, std.Log } {
+///     fn names() -> Vec<str> { ["todo-cleanup"] }
+///     fn run(job: groot.jobs.Job) -> str fails { groot.jobs.Failed, sql.Error } {
+///         match job.name {
+///             "todo-cleanup" => groot.jobs.output(cleanup(job)?),
+///             _ => fail groot.jobs.unknown(job),
+///         }
+///     }
+/// }
+/// ```
+namespace groot.jobs
+
+/// The jobs an app has. The kit asks for one layer; an app without jobs uses `Handlers.None`.
+pub service Handlers default Handlers.None {
+    /// The names [[run]] knows. A job with another name waits in the queue.
+    fn names() -> Vec<str>
+    /// Runs one job. What it returns is kept as the job's output, as JSON text
+    /// ([[groot.jobs.output]]; `""` for nothing). A failure is a failed try: the job runs again
+    /// later while it has retries left. Several jobs run at once.
+    ///
+    /// A trap (an index out of range, an overflow) isn't a failure: it ends the whole app.
+    /// The job is then tried again once `active_timeout_ms` has passed.
+    fn run(job: Job) -> str fails { Failed, sql.Error, http.Answered }
+}
+
+pub layer Handlers.None: Handlers {
+    fn names() -> Vec<str> { [] }
+    fn run(job: Job) -> str fails { Failed } { fail unknown(job) }
+}
+
+/// Why a job couldn't do its work.
+@derive(Eq, Show)
+pub struct Failed { pub message: str }
+
+pub fn failed(message: str) -> Failed { Failed { message: message.clone() } }
+
+/// The failure for a job whose name no handler has.
+pub fn unknown(job: Job) -> Failed { Failed { message: "No handler for ${job.name}" } }
+
+/// A result as the JSON text [[Handlers.run]] returns.
+pub fn output<T: std.Json>(value: T) -> str { std.json.encode(value) }
+
+/// The data the job was queued with. A job queued with none reads as `{}`, so a type whose
+/// fields all have defaults always decodes.
+pub fn Job.payload<T: std.Json>(job: Job) -> T fails { Failed } {
+    std.json.decode<T>(if job.data == "null" { "{}" } else { job.data.clone() }) catch { e => fail Failed { message: "job data: ${e.format()}" } }
+}
+
+/// Which try this is: 1 for the first.
+pub fn Job.attempt(job: Job) -> i64 { job.retry_count + 1 }
+
+/// Writes a line to the app's log and to the job's own, which the dashboard shows.
+pub fn Job.info(job: Job, message: str, fields: [std.log.Field] = NO_FIELDS) needs { sql.Db, std.sys.Clock, std.Log } {
+    log_line(job, .Info, message, fields)
+}
+
+pub fn Job.warn(job: Job, message: str, fields: [std.log.Field] = NO_FIELDS) needs { sql.Db, std.sys.Clock, std.Log } {
+    log_line(job, .Warn, message, fields)
+}
+
+pub fn Job.error(job: Job, message: str, fields: [std.log.Field] = NO_FIELDS) needs { sql.Db, std.sys.Clock, std.Log } {
+    log_line(job, .Error, message, fields)
+}
+
+priv const NO_FIELDS: [std.log.Field; 0] = []
+
+priv fn log_line(job: Job, level: std.log.Level, message: str, fields: [std.log.Field]) needs { sql.Db, std.sys.Clock, std.Log } {
+    let all: Vec<std.log.Field> = [.Str("jobId", job.id), .Str("jobName", job.name)]
+    for f in fields { all.push(f) }
+    std.Log.log(level, "jobs", message, all)
+    keep_line(job, level, message, if fields.len() == 0 { "null" } else { fields_json(fields) })
+}
+
+/// Stores a line in the job's log. It must not stop the job, so a failure only goes to the app's log.
+priv fn keep_line(job: Job, level: std.log.Level, message: str, data: str) needs { sql.Db, std.sys.Clock, std.Log } {
+    let name = std.text.ascii_lower_str(level.as_str())
+    try {
+        let _ = sql"INSERT INTO job_logs (job_id, job_name, level, message, data, timestamp)
+            VALUES (${job.id}, ${job.name}, $name, $message, ${or_null(data, "null")}, ${groot.time.now_ms()})".exec()?
+    } catch { e => log_problem("a job's log line was lost", job.id, e) }
+}
+
+priv fn log_problem(what: str, job_id: str, e: sql.Error) needs { std.Log } {
+    let why = std.text.show(e)
+    std.Log.error(what, [.Str("jobId", job_id), .Str("error", why)])
+}
+
+priv fn fields_json(fields: [std.log.Field]) -> str {
+    let out = "{"
+    for f in fields {
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(f.key().to_owned()))
+        out.push(":")
+        out.push(match f {
+            .Str(_, v) => std.json.encode(v.to_owned()),
+            .Int(_, v) => std.json.encode(v),
+            .Uint(_, v) => std.json.encode(v),
+            .Float(_, v) => std.json.encode(v),
+            .Bool(_, v) => std.json.encode(v),
+        })
+    }
+    out.push("}")
+    out
+}
