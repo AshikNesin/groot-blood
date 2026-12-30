@@ -1,0 +1,119 @@
+namespace groot.storage
+
+priv fn put(key: str, text: str, kind: str = "") needs { Store } fails { Error } { Store.put(key, std.bytes.of_str(text), kind)? }
+priv fn read(key: str) -> str needs { Store } fails { Error } { std.text.from_utf8_lossy(Store.get(key, 1_000)?.bytes) }
+priv fn keys(p: Page) -> str { std.text.join(p.objects.map { o => o.key.clone() }, ",") }
+priv fn missing(key: str) -> bool needs { Store } { (try Store.head(key)) is .Err(.NotFound { .. }) }
+
+/// What every store must do.
+priv fn contract() needs { Store } fails { Error } {
+    put("docs/report.txt", "hello", "text/plain")?
+    let o = Store.head("docs/report.txt")?
+    assert o.key == "docs/report.txt" && o.size == 5 && o.content_type == "text/plain" && o.modified is .Some(_)
+    put("docs/report.txt", "replaced!", "text/plain")?
+    assert read("docs/report.txt")? == "replaced!"
+    assert std.text.from_utf8_lossy(Store.get_range("docs/report.txt", 2, 5)?) == "pla"
+    assert (try Store.get("docs/report.txt", 8)) is .Err(.TooLarge { limit: 8 })
+    assert missing("docs/none.txt") && missing("docs/report.txt/deeper") && missing("docs")
+
+    for key in ["docs/sub/a.txt", "docs/sub/b.txt", "docs2/c.txt", "top.txt"] { put(key, key)? }
+    let folder = Store.list(Listing { prefix: "docs/", folders: true })?
+    assert keys(folder) == "docs/report.txt" && folder.folders == ["docs/sub/"] && folder.next == ""
+    let root = Store.list(Listing { folders: true })?
+    assert keys(root) == "top.txt" && root.folders == ["docs/", "docs2/"]
+    assert keys(Store.list(Listing { prefix: "docs/su" })?) == "docs/sub/a.txt,docs/sub/b.txt"
+    assert keys(Store.list(Listing { prefix: "nope/" })?) == ""
+
+    let first = Store.list(Listing { prefix: "docs", limit: 3 })?
+    assert keys(first) == "docs/report.txt,docs/sub/a.txt,docs/sub/b.txt" && first.next != ""
+    let last = Store.list(Listing { prefix: "docs", limit: 3, after: first.next })?
+    assert keys(last) == "docs2/c.txt" && last.next == ""
+
+    Store.copy("docs/sub/a.txt", "copied/a.txt")?
+    assert read("copied/a.txt")? == "docs/sub/a.txt"
+    assert (try Store.copy("nope.txt", "x.txt")) is .Err(.NotFound { .. })
+    Store.delete(["docs/sub/a.txt", "docs/sub/b.txt", "never.txt"])?
+    assert Store.list(Listing { prefix: "docs/", folders: true })?.folders.is_empty()
+
+    for key in ["", "../escape.txt", "a/../../escape.txt", "/abs.txt", "a//b", "a\\..\\b", ".", "a/", "a\0b"] {
+        assert (try put(key, "x")) is .Err(.InvalidKey { .. })
+        assert (try Store.head(key)) is .Err(.InvalidKey { .. })
+        assert (try Store.copy("top.txt", key)) is .Err(.InvalidKey { .. })
+    }
+}
+
+test "the contract, in memory" {
+    provide { std.sys.Clock.Test, Store.Memory } {
+        contract()?
+        put("plain", "x")?
+        assert Store.head("plain")?.content_type == "application/octet-stream"
+    }
+}
+
+test "the contract, on disk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { Store.Local("${dir.path()}/uploads") } {
+            assert keys(Store.list(Listing {})?) == ""
+            contract()?
+        }
+    }
+}
+
+test "on disk, the name decides the type" {
+    for (name, kind) in [("a.PNG", "image/png"), ("b.json", "application/json"), ("c", "application/octet-stream"), ("d.weird", "application/octet-stream"), ("e.", "application/octet-stream")] {
+        assert content_type_of(name) == kind
+    }
+}
+
+test "on disk, links lead nowhere" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let base = dir.path().clone()
+        std.sys.Fs.make_dir_all("$base/outside")?
+        std.sys.Fs.make_dir_all("$base/uploads")?
+        std.sys.Fs.write_atomic("$base/outside/secret.txt", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("$base/outside", "$base/uploads/link")?
+        std.sys.Fs.symlink("$base/outside/secret.txt", "$base/uploads/file.txt")?
+        provide { Store.Local("$base/uploads") } {
+            assert missing("link/secret.txt") && missing("file.txt")
+            assert (try Store.get("file.txt", 100)) is .Err(.NotFound { .. })
+            assert (try put("link/planted.txt", "x")) is .Err(.Blocked { .. })
+            assert !std.sys.Fs.exists("$base/outside/planted.txt")?
+            let all = Store.list(Listing { folders: true })?
+            assert all.objects.is_empty() && all.folders.is_empty()
+            assert keys(Store.list(Listing { prefix: "link/" })?) == ""
+            Store.delete(["link/secret.txt", "file.txt"])?
+            // Writing replaces the link itself, not what it points to.
+            put("file.txt", "mine")?
+            assert read("file.txt")? == "mine"
+        }
+        assert std.sys.Fs.read_text("$base/outside/secret.txt")? == "secret"
+    }
+}
+
+test "on disk, a file and a folder can't share a name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { Store.Local(dir.path().clone()) } {
+            put("a", "file")?
+            assert (try put("a/b", "x")) is .Err(.Blocked { .. })
+            put("d/e/f", "x")?
+            assert (try put("d/e", "x")) is .Err(.Blocked { .. })
+            assert (try put("n".repeat(300), "x")) is .Err(.Blocked { .. })
+            assert missing("n".repeat(300))
+            Store.delete(["d/e/f"])?
+            assert !std.sys.Fs.exists("${dir.path()}/d")? && std.sys.Fs.exists(dir.path())?
+        }
+    }
+}
+
+test "the environment picks the place" {
+    let env = groot.config.Env.parse([("APP_ENV", "test"), ("UPLOADS_DIR", "/data/up")])?
+    assert Place.from_env(env)? is .Folder { path: "/data/up" }
+    let ftp = groot.config.Env.parse([("APP_ENV", "test"), ("STORAGE_DRIVER", "ftp")])?
+    assert (try Place.from_env(ftp)) is .Err(_)
+}

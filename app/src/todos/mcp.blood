@@ -1,0 +1,44 @@
+/// The todos as MCP tools: what an AI client can do with them. Each tool calls the function its
+/// route calls. Copy this to offer another feature's tools.
+namespace app.todos
+
+@derive(std.Json, std.JsonSchema)
+priv struct TodoList { todos: Vec<Todo> }
+
+@derive(std.Json, std.JsonSchema)
+priv struct ToolNewTodo {
+    /// What needs doing
+    title: str,
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct Completed { id: i64, completed: bool }
+
+/// Adds the todo tools to the ones provided before it.
+pub layer Tools: groot.mcp.Tools needs { groot.mcp.Tools, sql.Db, std.sys.Clock, std.Log } {
+    fn list(caller: groot.mcp.Caller) -> Vec<groot.mcp.Tool> {
+        let tools = groot.mcp.Tools.list(caller)
+        tools.push(groot.mcp.Tool.new("list_todos", "List todos", "List every todo, newest first.")
+            .gives<TodoList>()
+            .hint(groot.mcp.Hints { read_only_hint: .Some(true) }))
+        tools.push(groot.mcp.Tool.new("create_todo", "Create todo", "Add a todo.")
+            .takes<ToolNewTodo>().rule("title", "minLength", "1").gives<Todo>()
+            .hint(groot.mcp.Hints { read_only_hint: .Some(false), idempotent_hint: .Some(false) }))
+        tools.push(groot.mcp.Tool.new("set_todo_completed", "Complete or reopen a todo", "Mark a todo done, or reopen it.")
+            .takes<Completed>().rule("id", "exclusiveMinimum", "0").rule("id", "maximum", "9007199254740991").gives<Todo>()
+            .hint(groot.mcp.Hints { read_only_hint: .Some(false), idempotent_hint: .Some(true) }))
+        tools
+    }
+
+    fn call(mut c: groot.mcp.Call) -> groot.mcp.Reply fails { http.Answered } {
+        match c.name {
+            "list_todos" => groot.mcp.Reply.of(TodoList { todos: app.todos.list()? }),
+            "create_todo" => groot.mcp.Reply.of(create(NewTodo { title: c.args<ToolNewTodo>()?.title })?),
+            "set_todo_completed" => {
+                let given = c.args<Completed>()?
+                groot.mcp.Reply.of(update(given.id, TodoChange { completed: .Some(given.completed) })?)
+            },
+            _ => groot.mcp.Tools.call(mut c)?,
+        }
+    }
+}

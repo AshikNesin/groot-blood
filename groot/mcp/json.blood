@@ -1,0 +1,145 @@
+/// JSON as the MCP TypeScript SDK reads and prints it. Clients get the same bytes from this
+/// server as from groot's: key order kept, numbers as JavaScript prints them.
+namespace groot.mcp
+
+/// Reads one JSON document the way `JSON.parse` does: a repeated key keeps its first place and
+/// its last value. `None` when `text` isn't JSON.
+pub fn parse_json(text: str) -> Option<std.json.Value> {
+    let v = std.json.Value.parse(text) catch { _ => return .None }
+    .Some(as_js(move v))
+}
+
+/// `x` as JSON data.
+pub fn to_value<T: std.Json>(x: T) -> std.json.Value { parse_json(std.json.encode(x)) ?? .Null }
+
+priv fn as_js(move v: std.json.Value) -> std.json.Value {
+    match move v {
+        .Number { value } => .Number { value: std.json.Number { text: js_number(value.text) } },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(as_js(items.get(i).clone())) }
+            .List { items: out }
+        },
+        .Object { keys, values } => {
+            let last = last_values(keys)
+            let k = std.buf.new<str>()
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                if last[i] is .Some(from) { k.push(keys.get(i).clone()); out.push(as_js(values.get(from).clone())) }
+            }
+            .Object { keys: k, values: out }
+        },
+        other => other,
+    }
+}
+
+/// For each key, where its last value is. `None` for a repeat.
+priv fn last_values(keys: buf<str>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    let order: Vec<(str, u64)> = []
+    for i in 0..keys.len() { out.push(.Some(i)); order.push((keys.get(i).clone(), i)) }
+    order.sort_by { a, b => std.Ord.cmp((a.0.clone(), a.1), (b.0.clone(), b.1)) }
+    let first: u64 = 0
+    for i in 1..order.len() {
+        if order[i].0 == order[first].0 {
+            out[order[first].1] = .Some(order[i].1)
+            out[order[i].1] = .None
+        } else { first = i }
+    }
+    out
+}
+
+/// A JSON number as JavaScript prints it: `1.0` is `1`, `1e3` is `1000`, one too large is `null`.
+priv fn js_number(text: str) -> str {
+    let f = number(text) ?? return "null"
+    if f == 0.0 { return "0" }
+    // The shortest digits that read back as `f`, and where the decimal point goes among them.
+    let shown = std.json.encode(f)
+    let sign = if shown.starts_with("-") { "-" } else { "" }
+    let e = std.text.find(shown, "e") ?? shown.len()
+    let mantissa = shown[sign.len()..e].clone()
+    let exponent: i64 = if e == shown.len() { 0 } else { std.text.parse_i64(shown[e + 1..shown.len()]) ?? 0 }
+    let dot = std.text.find(mantissa, ".") ?? mantissa.len()
+    let digits = mantissa.replace(".", "").clone()
+    let point = dot.to_i64() + exponent
+    while digits.starts_with("0") { digits = digits[1..digits.len()].clone(); point -= 1 }
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    let n = digits.len().to_i64()
+    if point > 21 || point < -5 {
+        let rest = if n > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        let power = if point > 0 { "+${point - 1}" } else { "${point - 1}" }
+        return "$sign${digits[0..1]}${rest}e$power"
+    }
+    if point <= 0 { return "${sign}0.${"0".repeat((-point).to_u64())}$digits" }
+    if point >= n { return "$sign$digits${"0".repeat((point - n).to_u64())}" }
+    let at = point.to_u64()
+    "$sign${digits[0..at]}.${digits[at..digits.len()]}"
+}
+
+/// The number `text` stands for. `None` when it is too large for one.
+priv fn number(text: str) -> Option<f64> { try { .Some(std.json.decode<f64>(text)?) } catch { std.json.Bad { .. } => .None } }
+
+// Building JSON.
+
+priv fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn int(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn yes() -> std.json.Value { .Bool { value: true } }
+
+priv fn object(members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for m in members { o.push(m.0, m.1) }
+    o.finish()
+}
+
+priv fn array(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for x in items { out.push(x.clone()) }
+    .List { items: out }
+}
+
+/// `o` with `key` set: in its place when it has the key, else at the end.
+priv fn with_key(o: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let found = false
+    if o is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key { out.push(key, value); found = true } else { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if !found { out.push(key, value) }
+    out.finish()
+}
+
+// Reading JSON.
+
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+/// The string under `key`. `None` when it is missing or something else.
+priv fn str_at(v: std.json.Value, key: str) -> Option<str> { v.get_view(key)?.as_str() }
+
+/// What Zod calls the type of a value in "received …".
+priv fn type_name(v: Option<view std.json.Value>) -> str {
+    let .Some(x) = v else { return "undefined" }
+    match x {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+test "JSON reads and prints as JavaScript does" {
+    for (given, want) in [
+        ("1.0", "1"), ("-0", "0"), ("1e3", "1000"), ("0.10", "0.1"), ("1e-7", "1e-7"), ("0.000001", "0.000001"),
+        ("0.00000123", "0.00000123"), ("1.5e-9", "1.5e-9"), ("123456789012345680000", "123456789012345680000"), ("1e21", "1e+21"),
+        ("-1.25e30", "-1.25e+30"), ("9007199254740993", "9007199254740992"), ("1234.5", "1234.5"), ("1e999", "null"), ("5e-324", "5e-324"),
+        (r#"{"b":1,"a":[1.0,{"x":2e0}],"b":3}"#, r#"{"b":3,"a":[1,{"x":2}]}"#),
+        (r#""\/\u007f\u0001\b é""#, "\"/\u{7f}\\u0001\\b é\""),
+    ] { assert (parse_json(given) ?? .Null).encode() == want }
+    for bad in ["", "{", "{nope", "1 2", "[1,]", "\"\\ud800\"x", "${"[".repeat(5_000)}"] { assert parse_json(bad) is .None }
+}
+
+/// `bytes` as text. What isn't UTF-8 reads as `�`.
+priv fn utf8(bytes: [u8]) -> str { bytes.to_vec().into_str_lossy() }

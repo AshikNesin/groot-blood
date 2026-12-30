@@ -67,8 +67,8 @@ pre{background:var(--plum);color:#fbe6ee;border-radius:12px;padding:18px;overflo
 <header>
 <div><h1>A Blood foundation for your new apps</h1>
 <p><b>Build groot-blood as versioned Blood packages plus a small starter app.</b> Keep groot's React interface and its <code>/api/v1</code>, so it feels like your other boilerplates.</p>
-<p>Start with six short experiments. Blood is a pre-alpha language, and two of the experiments can stop the project.</p>
-<p>Your part: check six decisions, sort the features, then copy your review back to the chat.</p></div>
+<p>It gets every feature of groot-go, passkeys included, plus S3 storage. Blood 0.0.27 passed the six experiments I ran first, any of which could have changed the plan.</p>
+<p>Your part: check four decisions and the build order, then copy your review back to the chat.</p></div>
 <div class="world"><div class="seg" id="modes" role="group" aria-label="Where the app runs"></div>
 <div class="code"><strong>Your todos feature</strong><small>The same code each time. It only lists what it needs.</small></div>
 <div id="wires"></div><p id="why" aria-live="polite"></p></div>
@@ -81,19 +81,19 @@ pre{background:var(--plum);color:#fbe6ee;border-radius:12px;padding:18px;overflo
 <div class="saved"><strong>31%</strong><p>of groot-go's own packages cover areas where Blood already has an official library: MCP protocol, OTLP export, cron, config, rate limits, routing, CBOR and ZIP. That is 4,903 of 15,864 lines, tests excluded. We still write the code that connects them.</p><div class="bar" role="img" aria-label="31 percent"><i></i></div></div>
 </section>
 
-<section id="decisions"><h2>Six decisions that are yours</h2>
-<p class="lead">My pick is selected in each. Change any of them and add a note if something is off.</p><div id="decs"></div></section>
+<section id="decisions"><h2>Four decisions that are yours</h2>
+<p class="lead">You settled two already: unaudited Blood code is fine for personal apps, so every app uses built-in sign-in, and passkeys are in. My pick is selected in the rest.</p><div id="decs"></div></section>
 
-<section id="scope"><h2>Sort the features</h2>
-<p class="lead">The first version is the smallest set that lets you start a real app. Things I moved to later have a specific blocker in Blood today.</p><div id="feats"></div></section>
+<section id="scope"><h2>Every groot-go feature is in</h2>
+<p class="lead">The text says what Blood gives us and what we write. Move anything you can live without. groot can also run on Cloudflare Workers; this, like groot-go, cannot.</p><div id="feats"></div></section>
 
 <section id="repo"><h2>What the repository looks like</h2>
 <p class="lead" id="repolead"></p>
-<div class="repo"><div class="tree" id="tree" role="group" aria-label="Files"></div><div><h3 id="fname"></h3><p id="fdesc"></p><pre id="fcode" tabindex="0"></pre><p id="fnote" style="color:var(--dim);font-size:15px">Sketch based on Blood 0.0.27's documentation. I have not compiled it.</p></div></div></section>
+<div class="repo"><div class="tree" id="tree" role="group" aria-label="Files"></div><div><h3 id="fname"></h3><p id="fdesc"></p><pre id="fcode" tabindex="0"></pre><p id="fnote" style="color:var(--dim);font-size:15px">Sketch. The experiments compiled similar routes, SQL and packages, but not these exact files.</p></div></div></section>
 
 <section id="build"><h2>Build order</h2>
-<p class="lead">Each step ends with something you can run.</p>
-<div class="gate"><h3>Step 0 decides whether we continue</h3><p>If the server freezes during a login, or a database does not survive a crash, and the fallback fails too, I stop and recommend groot-go for new apps until Blood matures.</p></div>
+<p class="lead">Each step ends with something you can run. The experiments come first because they decided whether to continue.</p>
+<div class="gate"><h3>Step 0 is done: go ahead</h3><p>I ran all six on December 30 with Blood 0.0.27. Two needed their fallback or a workaround, noted below. The programs were throwaway and are not in this repository.</p></div>
 <div id="spikes"></div><div id="phases" style="margin-top:26px"></div></section>
 
 <section id="risks"><h2>What could hurt you</h2>
@@ -110,10 +110,10 @@ pre{background:var(--plum);color:#fbe6ee;border-radius:12px;padding:18px;overflo
 {
 const $=i=>document.getElementById(i), esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const MODES={
- Production:{w:[['sql.Db','SQLite file on disk'],['Clock','the real time'],['Identity','a login proxy or built-in sign-in'],['Crypto','AWS-LC, a native library'],['HTTP','a real port behind Caddy']],y:'main.blood picks these once. No feature code knows which ones it got.'},
- Development:{w:[['sql.Db','data/dev.db'],['Clock','the real time'],['Identity','built-in sign-in'],['Crypto','AWS-LC, same as production'],['HTTP','port 3000, with Vite in front']],y:'Close to production, so surprises show up on your machine.'},
- Tests:{w:[['sql.Db','a fresh database in memory'],['Clock','a clock the test controls'],['Identity','a user the test names'],['Crypto','not reached by todos'],['HTTP','direct calls, no port']],y:'Tests call the real routes and run real SQL without opening a socket or a file.'},
- 'Disk failure':{w:[['sql.Db','a SQLite file on a simulated disk'],['Clock','a clock the test controls'],['Identity','a user the test names'],['Crypto','not reached by todos'],['HTTP','direct calls, no port']],y:'Blood ships a disk simulator that fails on demand. We will try it under SQLite in step 0; that pairing is not something I have confirmed.'}};
+ Production:{w:[['sql.Db','SQLite file on disk'],['Clock','the real time'],['Storage','S3 or a local folder'],['Crypto','Blood\'s own package'],['HTTP','a real port behind Caddy']],y:'main.blood picks these once. No feature code knows which ones it got.'},
+ Development:{w:[['sql.Db','data/dev.db'],['Clock','the real time'],['Storage','data/uploads'],['Crypto','same as production'],['HTTP','port 3000, with Vite in front']],y:'Close to production, so surprises show up on your machine.'},
+ Tests:{w:[['sql.Db','a fresh database in memory'],['Clock','a clock the test controls'],['Storage','files in memory'],['Crypto','same as production'],['HTTP','direct calls, no port']],y:'Tests call the real routes and run real SQL without opening a socket or a file.'},
+ 'Disk failure':{w:[['sql.Db','a SQLite file on a simulated disk'],['Clock','a clock the test controls'],['Storage','files in memory'],['Crypto','same as production'],['HTTP','direct calls, no port']],y:'Blood ships a disk simulator that fails on demand. I have not tried it under SQLite yet. Step 1 does.'}};
 const NEEDS=[
 ['Start on your feature the first day','One command creates an app with sign-in, a database, jobs, tests and a Docker image already working. Todos is the example you delete.'],
 ['Send one fix to every app','The shared code is a set of packages with version tags. An app updates by changing a tag. Your code and mine never sit in the same files, so there is nothing to merge.'],
@@ -124,37 +124,32 @@ const DECS=[
 {id:'share',q:'How do your apps get the shared code?',w:'groot and groot-go copy it into each app and merge updates. Blood has Git packages with a lock file, and its docs recommend them for sharing.',o:[
  ['Packages with version tags','An update is a version bump. The app cannot edit shared code in place; to fix it, point the app at a local copy, then send the fix here.'],
  ['Copy and merge, like groot-go','You can patch shared code inside an app. We port or reuse a sync tool of about 3,000 lines, and every Blood syntax change can cause conflicts in every app.']]},
-{id:'login',q:'What guards a production app?',w:'Blood\'s docs say not to use its cryptography in production. AWS-LC itself is an established library, but the docs call the Blood code that connects to it unaudited.',o:[
- ['Both, chosen per app','Built-in sign-in for private and low-risk apps. For public ones, a proxy such as oauth2-proxy signs people in, and the app trusts its header only from the proxy\'s address.'],
- ['Built-in sign-in only','Less to build and the same as groot. Every public app then depends on unaudited code.'],
- ['Login proxy only','Follows Blood\'s advice most closely. Every app, even a small one, needs a proxy in front.']]},
 {id:'session',q:'How do sessions work?',w:'The browser holds the session cookie and the React code never reads what is inside, so either choice works with the same interface.',o:[
- ['Random token, stored as a hash','Signing out one device is deleting one row. It avoids Blood\'s jwt package, which is marked early and unaudited.'],
+ ['Random token, stored as a hash','Signing out one device is deleting one row. A stolen database does not contain usable sessions.'],
  ['Signed JWT, like groot','The same mechanism as the other two. Signing out ends every session of the account.']]},
-{id:'passkey',q:'Do passkeys go in the first version?',w:'Most passkeys sign with a method called P-256. AWS-LC\'s Blood package does not expose it, so only Blood\'s own unaudited version is available.',o:[
- ['Wait','Passwords and the login proxy cover the first version. The passkey page stays off.'],
- ['Include them','Matches groot. A mistake in that unaudited code could let someone sign in as you.']]},
 {id:'pace',q:'How fast do we follow new Blood releases?',w:'Release 0.0.27 alone changed how TLS, cryptography and package permissions are set up.',o:[
  ['Move when there is a reason','Pin 0.0.27. A weekly check builds against the latest release and reports what broke, without changing anything.'],
  ['Follow every release','You get fixes sooner. Expect frequent repair work, recently almost daily.']]},
 {id:'use',q:'What will you run on it first?',w:'This decides how much proof we need before other apps depend on it.',o:[
  ['A small internal app','It proves the foundation where a crash or lost hour of data is an annoyance.'],
- ['A public app with real users','Possible behind a login proxy, with frequent backups. I would advise against it today.']]}];
+ ['A public app with real users','Its sign-in and encryption would rest on unaudited code. I would advise against it today.']]}];
 const FEATS=[
 ['server','Server and health checks','Clean shutdown, request logs, groot\'s response format, and the React files served from disk.',0],
-['config','Settings from the environment','groot\'s variable names. Reports every mistake at once and refuses unsafe defaults in production.',0],
-['db','Database and migrations','SQLite. Blood\'s migrator keeps one numbered list, so shared and app migrations would block each other. We write a small two-list version.',0],
-['auth','Sign-in, sessions and first-run setup','Works with groot\'s existing login and setup pages, and limits repeated attempts.',0],
+['config','Settings from the environment','groot\'s variable names, plus the settings page. Refuses unsafe defaults in production.',0],
+['db','Database and migrations','SQLite. We write a small migrator that keeps shared and app migrations in separate lists.',0],
+['auth','Sign-in, sessions and first-run setup','Works with groot\'s login and setup pages, and limits repeated attempts. Every request runs on a worker, so a slow password hash holds up nobody.',0],
+['passkey','Passkeys','Blood has the signature check and the CBOR reader. We write the WebAuthn rules around them and test against a virtual authenticator.',0],
+['keys','API keys','For scripts and agents, stored as hashes, as in groot-go.',0],
 ['ui','React interface','groot\'s components, app layout and settings pages, copied unchanged as groot-go does.',0],
 ['todo','Todos example','One feature that touches routes, SQL, a job and tests. It shows the pattern to copy.',0],
-['jobs','Background jobs and dashboard','Retries and schedules in UTC. Blood\'s model checker can try every order of crash, retry and cancel in a small model of the queue.',0],
+['jobs','Background jobs and dashboard','Retries and schedules in UTC, with groot\'s dashboard. Blood\'s model checker tries crash, retry and cancel in every order.',0],
+['files','File storage: local folder and S3','One storage interface with two versions, chosen by settings. S3 covers AWS, Cloudflare R2 and other compatible services. We write the request signing and the upload form parser.',0],
+['kv','Key-value store','A table with expiry times, plus groot\'s page for it.',0],
+['ai','AI model client','Anthropic and OpenAI-style providers, streaming and structured output, over Blood\'s HTTP client.',0],
+['mcp','MCP server with OAuth sign-in','Blood has the MCP protocol. Its OAuth helpers only cover clients, so we write the server side.',0],
+['otel','Log export and phone notifications','Blood has an OTLP exporter. Pushover is one HTTPS call.',0],
 ['tests','Test kit','One call gives a test the whole app in memory with a signed-in user.',0],
-['agent','Agent guide','AGENTS.md plus Blood\'s own skill, saved at the pinned version so agents write syntax that compiles.',0],
-['files','File storage','I found no multipart form parser in Blood\'s http package, which browser uploads need. We would write and fuzz one.',1],
-['mcp','MCP server','Blood has an early MCP package. Its OAuth helpers serve clients, so we would write the sign-in server ourselves.',1],
-['ai','AI model client','Needs outgoing HTTPS. Blood\'s own TLS is unaudited; the AWS-LC version needs a trial first.',1],
-['otel','Log export and phone notifications','Also need outgoing HTTPS. Until then, logs go to standard error.',1],
-['kv','Key-value store','A plain table does the same job. Add it when an app asks for it.',2]];
+['agent','Agent guide','AGENTS.md plus Blood\'s own skill, saved at the pinned version so agents write syntax that compiles.',0]];
 const STAGE=['First version','Later','Skip'];
 const FILES=[
 ['app/src/main.blood','The only file that chooses real services.',`namespace app
@@ -162,12 +157,12 @@ const FILES=[
 pub fn main() fails { groot.StartError } {
     provide {
         std.sys.Host, std.tasks.PoolTasks,
-        crypto.awslc.Sys, crypto.awslc.Live,
+        crypto.Unaudited, tls.Unaudited,
     } {
         let env = groot.Env.load()?
         provide {
             sql.sqlite.Open(env.database, .{ readers: 4 }),
-            groot.Identity.Password,
+            groot.Storage.S3(env.s3),   // or groot.Storage.Local(env.uploads)
             Todos.Live,
         } {
             groot.migrate(app.MIGRATIONS)?
@@ -214,7 +209,9 @@ test "a missing todo answers 404" {
 ['groot/','The shared packages: groot (server, sign-in, settings), groot.jobs and groot.testing.',`groot/
   package.blood        name: "groot"
   api/                 response format, errors, field validation
-  identity/            Password and Proxy sign-in, sessions
+  identity/            passwords, passkeys, sessions, API keys
+  storage/             Local and S3
+  ai/  mcp/  kv/  notify/
   config/              environment and app settings
   database/            two-list migrator, shared tables
   server/              routes, health, React files, shutdown
@@ -253,7 +250,7 @@ const PKG=[`Package {
             caps: [.Clock, .Env, .Fs, .Net, .Random]
         }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "crypto", source: .Blood }
         // http, sql.sqlite, groot.jobs ...
     ]
     grants: [
@@ -268,32 +265,36 @@ const PKG=[`Package {
         Dep { name: "groot" }
         Dep { name: "groot.jobs" }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "crypto", source: .Blood }
     ]
 }`];
 const SPIKES=[
-['Install Blood 0.0.27 and build in Docker','A new project passes its tests on this machine and in the image.','Set BLOOD_CPU=generic for older processors.'],
-['Make generated routes answer in groot\'s format','groot\'s login page works unchanged.','Write the router by hand; Blood supports that too.'],
-['Log in without freezing the server','Health checks stay fast while passwords are being hashed.','Move only the hashing to worker threads. If that fails, stop.'],
-['Kill the server during writes, 100 times','The official sqlite3 tool finds no damage and no confirmed write is missing.','Turn on full flushing for every commit. If that fails, stop.'],
-['Use a tagged package from a second repository','A new app builds from the tag with only the permissions listed.','Use copy and merge.'],
-['Serve the built React app','Pages load, refresh and cache correctly.','Let Caddy serve the files.']];
+['Install Blood 0.0.27 and build in Docker','Passed. It built in Debian for generic processors, and the 123 MB image answered requests.','Nothing.'],
+['Answer in groot\'s format','Passed with a workaround. Blood\'s generated routes drop an error\'s own code and message unless the route fails with http.Answered.','Shared code gives every route one error helper.'],
+['Log in without freezing the server','Passed on the fallback. On the main thread, one slow login held up a health check. On workers, four at once left the slowest health check at 0.5 ms.','Every request now runs on a worker and shares the database pool. 8,432 writes and 5,650 reads under load all succeeded; the slowest 1% took 18.6 ms or more.'],
+['Kill the server during writes, 100 times','Passed. All 31,595 confirmed writes were there, and the official SQLite library found no damage. This does not cover a power cut.','Turn on full flushing in production.'],
+['Use a tagged package from a second repository','Passed. A second project locked the tag and used two shared packages. I used a local repository, not GitHub.','Repeat it from GitHub at v0.1.0.'],
+['Serve the built React app','Passed. groot-go\'s real login page loaded without script errors. Signing in was not part of this test.','Sign-in comes in step 2.'],
+['Extra: passkeys and S3','Passed. Blood accepted a real passkey-type signature and refused a tampered one. A 3 MB upload and download over HTTPS had correct S3 signatures, against a test server.','Try a real bucket and a real passkey.']];
 const PHASES=[
 ['1. One thin slice','Open the todos page, add a todo, restart, and it is still there.',['Server, settings, database, response format, React files','The todos feature and its first tests','CI and the Docker image']],
-['2. Sign-in','Set up the first account, sign in and out, change settings.',['Accounts, sessions, admin access and limits on attempts','The login option you chose above','A test that lists every route and fails if one has no guard']],
+['2. Sign-in','Set up the first account, sign in with a password or a passkey, and sign out.',['Accounts, sessions, passkeys, API keys and limits on attempts','The settings page','A test that lists every route and fails if one has no guard']],
 ['3. Jobs','Schedule a job, crash the server, and watch it finish after the restart.',['Queue, retries, schedules and groot\'s dashboard API','A model check of every job state']],
-['4. Prove it is a foundation','A second app starts from one command, then takes an update from v0.1.0 to v0.1.1 without touching its own code.',['The new-app command and upgrade guide','Agent guide and Blood\'s skill','The move back to groot-go, tried once for real']]];
+['4. Files and key-value store','Upload a photo in the storage page, switch the settings to S3, and do it again.',['Upload parser, tested with random broken input','Local and S3 storage passing the same tests, and folder downloads as ZIP','Key-value store and its page']],
+['5. AI, MCP and alerts','Connect an MCP client, call a tool that uses a model, and get a phone alert when a job fails.',['AI client with streaming','MCP server and OAuth sign-in','Log export and Pushover']],
+['6. Prove it is a foundation','A second app starts from one command, then takes an update from v0.1.0 to v0.1.1 without touching its own code.',['The new-app command and upgrade guide','Agent guide and Blood\'s skill','The move back to groot-go, tried once for real']]];
 const RISKS=[
 ['One bad line can stop the whole server','In Blood, an overflow or an out-of-range index ends the process, not just the request.','Request code uses the versions that return errors. The container restarts the server, and interrupted jobs run again, so every job must be safe to run twice.'],
-['Safe code may still corrupt memory','Blood says its ownership checker has known gaps.','Back up the database on a schedule, and keep public apps behind a proxy.'],
+['The sign-in and encryption code is unaudited','You accepted this for personal apps. A flaw could still let someone in or expose S3 and AI keys. Blood also says its ownership checker has known gaps.','Back up the database on a schedule. Give each app its own keys with narrow access. Review this before any app has other people\'s data.'],
+['Many slow requests at once fill the workers','There are 16 workers. A request that waits on the database or an AI provider keeps one busy.','Raise the worker count in the settings, and move long work to a job.'],
 ['Recent writes can be lost in a power cut','That is the default for SQLite in Blood.','Production uses full flushing, which is slower.'],
 ['It cannot be a single file like groot-go','I found no way to put the React files inside a Blood binary.','Ship a Docker image with the binary and the files side by side.'],
 ['Blood does not take outside code changes','Its README says it accepts bug reports but not pull requests.','We work around bugs in groot/ and report them.']];
 
-const base=()=>({mode:'Production',file:0,d:Object.fromEntries(DECS.map(d=>[d.id,0])),n:{},f:Object.fromEntries(FEATS.map(f=>[f[0],f[3]])),g:''});
-const KEY='groot-blood-plan-1';
+const base=()=>({mode:'Production',file:0,d:Object.fromEntries(DECS.map(d=>[d.id,0])),n:{},f:Object.fromEntries(FEATS.map(f=>[f[0],f[3]])),g:'',v:2});
+const KEY='groot-blood-plan-2';
 let S=base();
-const load=x=>{if(!x||!x.d)return;const b=base();
+const load=x=>{if(!x||!x.d||x.v!==2)return;const b=base();
  for(const d of DECS)if(d.o[x.d[d.id]])b.d[d.id]=x.d[d.id];
  for(const f of FEATS)if(STAGE[x.f?.[f[0]]])b.f[f[0]]=x.f[f[0]];
  b.n={...x.n};b.g=x.g||'';if(MODES[x.mode])b.mode=x.mode;if(FILES[x.file])b.file=x.file;S=b};
@@ -318,7 +319,7 @@ $('needlist').innerHTML=NEEDS.map(n=>`<div class="need"><h3>${n[0]}</h3><p>${n[1
 $('decs').innerHTML=DECS.map(d=>`<div class="dec"><h3 id="q-${d.id}">${d.q}</h3><p>${d.w}</p><div class="opts" role="radiogroup" aria-labelledby="q-${d.id}">${d.o.map((o,i)=>`<button class="opt" role="radio" data-d="${d.id}" data-i="${i}">${i?'':'<em>My pick</em>'}<b>${o[0]}</b><span>${o[1]}</span></button>`).join('')}</div><textarea id="n-${d.id}" data-n="${d.id}" rows="1" aria-label="Note on: ${d.q}" placeholder="Add a note"></textarea></div>`).join('');
 $('feats').innerHTML=FEATS.map(f=>`<div class="feat"><div><h3>${f[1]}</h3><p>${f[2]}</p></div><div class="seg" role="group" aria-label="${f[1]}">${STAGE.map((s,i)=>`<button data-f="${f[0]}" data-i="${i}">${s}</button>`).join('')}</div></div>`).join('');
 $('tree').innerHTML=FILES.map((f,i)=>`<button data-t="${i}">${f[0]}</button>`).join('');
-$('spikes').innerHTML=SPIKES.map(s=>`<div class="spike"><h3>${s[0]}</h3><div><small>Passes when</small>${s[1]}</div><div><small>If it fails</small>${s[2]}</div></div>`).join('');
+$('spikes').innerHTML=SPIKES.map(s=>`<div class="spike"><h3>${s[0]}</h3><div><small>Result</small>${s[1]}</div><div><small>What it means for the build</small>${s[2]}</div></div>`).join('');
 $('phases').innerHTML=PHASES.map(p=>`<div class="phase"><h3>${p[0]}</h3><div><p><b>Done when:</b> ${p[1]}</p><ul>${p[2].map(x=>`<li>${x}</li>`).join('')}</ul></div></div>`).join('');
 $('risklist').innerHTML=RISKS.map(r=>`<div class="need"><h3>${r[0]}</h3><div><p>${r[1]}</p><p style="margin-top:6px"><b>What we do:</b> ${r[2]}</p></div></div>`).join('');
 const fields=()=>{for(const t of document.querySelectorAll('[data-n]'))t.value=S.n[t.dataset.n]||'';$('general').value=S.g};

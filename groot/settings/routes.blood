@@ -1,0 +1,99 @@
+/// `/api/v1/settings`, behind a session.
+namespace groot.settings
+
+@derive(http.Api)
+pub service Api {
+    @http.get(path: "/")
+    fn index() -> Vec<Setting> fails { http.Answered }
+
+    @http.post(path: "/", status: 201)
+    @http.request(req)
+    fn add(req: http.Request) -> Setting fails { http.Answered }
+
+    @http.get(path: "/{key}", encoding: .Encoded)
+    fn show(key: str) -> Setting fails { http.Answered }
+
+    @http.put(path: "/{key}", encoding: .Encoded)
+    @http.request(req)
+    fn change(key: str, req: http.Request) -> Setting fails { http.Answered }
+
+    @http.delete(path: "/{key}", encoding: .Encoded)
+    fn remove(key: str) fails { http.Answered }
+}
+
+pub layer Api.Live: Api needs { sql.Db, std.sys.Clock, std.Log } {
+    fn index() -> Vec<Setting> fails { http.Answered } { all()? }
+    fn add(req: http.Request) -> Setting fails { http.Answered } {
+        let body = read(req, true)?
+        create(body.key, body.input)?
+    }
+    fn show(key: str) -> Setting fails { http.Answered } { get(key)? }
+    fn change(key: str, req: http.Request) -> Setting fails { http.Answered } { put(key, read(req, false)?.input)? }
+    fn remove(key: str) fails { http.Answered } { delete(key)? }
+}
+
+priv struct Body { key: str, input: Input }
+
+/// Reads a body by hand, because a setting's value is any JSON and is kept as it was sent.
+/// Every field that is wrong gets its own message, and unknown fields are dropped.
+priv fn read(req: http.Request, with_key: bool) -> Body fails { http.Answered } {
+    let text = std.bytes.to_str(req.body_bytes()) catch { _ => fail bad_json() }
+    if std.text.trim(text).is_empty() { text = "{}" }
+    let doc = std.json.Doc.parse(text) catch { _ => fail bad_json() }
+    let root = doc.root()
+    if !root.is_object() { fail groot.api.invalid("global", expected("object", .Some(root.kind()))) }
+
+    let problems = groot.api.Fields.new()
+    let out = Body { key: "", input: Input {} }
+    if root.get("value") is .Some(v) { out.input.value = std.bytes.to_str(v.raw_bytes()) ?? "null" }
+    if root.get("metadata") is .Some(m) {
+        if !m.is_object() {
+            problems.add("metadata", expected("object", .Some(m.kind())))
+        } else if m.get("description") is .Some(d) {
+            match d.as_str() {
+                .Some(s) => { out.input.description = .Some(s) },
+                .None => problems.add("metadata.description", expected("string", .Some(d.kind()))),
+            }
+        }
+    }
+    if with_key {
+        let sent = root.get("key")
+        let kind: Option<std.json.Kind> = if sent is .Some(k) { .Some(k.kind()) } else { .None }
+        let given: Option<str> = if sent is .Some(k) { k.as_str() } else { .None }
+        match given {
+            .Some(k) => {
+                out.key = std.text.trim(k)
+                if out.key.is_empty() { problems.add("key", "Key is required") } else if !fits_a_url(out.key) {
+                    problems.add("key", "Key can't hold a control character, a backslash, or a part between slashes that is empty or ends in a dot or a space")
+                }
+            },
+            .None => problems.add("key", expected("string", kind)),
+        }
+    }
+    problems.check()?
+    out
+}
+
+/// Whether `/settings/{key}` can name `key`. The router refuses a path that can't be a file name,
+/// so such a setting could be made but never changed or deleted.
+priv fn fits_a_url(key: str) -> bool {
+    std.text.split(key, "/").all { part =>
+        !part.is_empty() && !part.ends_with(".") && !part.ends_with(" ") && std.bytes.of_str(part).all { b => b >= 32 && b != 127 && b != '\\' }
+    }
+}
+
+priv fn bad_json() -> http.Answered { groot.api.refuse(400, "VALIDATION_ERROR", "Invalid JSON body") }
+
+/// The UI's schema library's words for a value of the wrong type. `None` is a missing field.
+priv fn expected(want: str, got: Option<std.json.Kind>) -> str {
+    let name = match got {
+        .None => "undefined",
+        .Some(.Null) => "null",
+        .Some(.Bool) => "boolean",
+        .Some(.Number) => "number",
+        .Some(.Str) => "string",
+        .Some(.Array) => "array",
+        .Some(.Object) => "object",
+    }
+    "Invalid input: expected $want, received $name"
+}

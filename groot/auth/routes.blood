@@ -1,0 +1,57 @@
+/// `/api/v1/auth`: sign in and out, first-run setup, and accounts.
+namespace groot.auth
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Setup { pub needs_setup: bool }
+
+@derive(std.Json)
+pub struct Done { pub status: str }
+
+@derive(http.Api)
+pub service Api {
+    @http.post(path: "/login")
+    @http.body(input)
+    fn login(input: Login) -> http.With<SignedIn> fails { http.Answered }
+
+    @http.get(path: "/setup")
+    fn needs_setup() -> Setup fails { http.Answered }
+
+    @http.post(path: "/setup", status: 201)
+    @http.body(input)
+    fn setup(input: CreateUser) -> http.With<SignedIn> fails { http.Answered }
+
+    @http.post(path: "/logout")
+    @http.request(req)
+    fn logout(req: http.Request) -> http.With<Done> fails { http.Answered }
+
+    @http.get(path: "/me")
+    @http.request(req)
+    fn me(req: http.Request) -> User fails { http.Answered }
+
+    @http.get(path: "/users")
+    @http.request(req)
+    fn users(req: http.Request) -> Vec<User> fails { http.Answered }
+
+    @http.post(path: "/users", status: 201)
+    @http.request(req)
+    @http.body(input)
+    fn add_user(req: http.Request, input: CreateUser) -> User fails { http.Answered }
+}
+
+pub layer Api.Live: Api needs { sql.Db, crypto.Crypto, groot.Conf, std.sys.Random, std.sys.Clock, std.Log } {
+    fn login(input: Login) -> http.With<SignedIn> fails { http.Answered } { start_session(authenticate(input)?)? }
+    fn needs_setup() -> Setup fails { http.Answered } { Setup { needs_setup: !has_any_user()? } }
+    fn setup(input: CreateUser) -> http.With<SignedIn> fails { http.Answered } {
+        let s = start_session(groot.auth.setup(input)?)?
+        s.status = 201
+        s
+    }
+    fn logout(req: http.Request) -> http.With<Done> fails { http.Answered } {
+        let clear = end_sessions(require(req)?)?
+        http.With.ok(Done { status: "logged out" }).with_header("Set-Cookie", clear)
+    }
+    fn me(req: http.Request) -> User fails { http.Answered } { require(req)? }
+    fn users(req: http.Request) -> Vec<User> fails { http.Answered } { require_admin_key(req)?; list_users()? }
+    fn add_user(req: http.Request, input: CreateUser) -> User fails { http.Answered } { require_admin_key(req)?; create_user(input, false)? }
+}

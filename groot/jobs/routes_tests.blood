@@ -1,0 +1,213 @@
+namespace groot.jobs
+
+@derive(std.Json)
+priv struct Token { token: str }
+
+/// The app the tests below call: the kit's routes and the test handlers.
+priv layer Site = { groot.storage.Store.Memory, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App }
+
+/// The header line of a second account, which isn't an admin.
+priv fn member() -> str needs { http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.json.Bad } {
+    let who = r#"{"email":"member@example.com","password":"correct horse"}"#
+    let _ = groot.testing.call(.Post, "/api/v1/auth/users", "X-Admin-Auth-Key: ${groot.config.DEV_ADMIN_AUTH_KEY}", who)
+    let token = groot.testing.call(.Post, "/api/v1/auth/login", "", who).data<Token>()?.token
+    "Authorization: Bearer $token"
+}
+
+priv fn body(text: str) -> str { "{\"success\":true,\"data\":$text}" }
+priv fn refusal(code: str, message: str) -> str { "{\"success\":false,\"error\":{\"code\":\"$code\",\"message\":${std.json.encode(message)}}}" }
+
+test "only admins get in" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Wake.None, SeenHere, TestJobs, Site } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let admin = groot.testing.sign_in()?
+            let other = member()?
+            assert groot.testing.get("/api/v1/jobs/stats").body == refusal("SESSION_INVALID", "No token provided")
+            let r = groot.testing.get("/api/v1/jobs/stats", other)
+            assert r.status == 403 && r.body == refusal("FORBIDDEN", "Admin access required")
+            assert groot.testing.call(.Post, "/api/v1/jobs", other, r#"{"jobName":"x"}"#).status == 403
+            let stats = groot.testing.get("/api/v1/jobs/stats", admin)
+            assert stats.status == 200 && stats.body == body(r#"{"created":0,"active":0,"completed":0,"failed":0,"cancelled":0}"#)
+        }
+    }
+}
+
+test "queue a job and read it" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Wake.None, SeenHere, TestJobs, Site } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let me = groot.testing.sign_in()?
+            let made = groot.testing.call(.Post, "/api/v1/jobs", me, r#"{"jobName":"send-email","data":{"to":"a@b.c"},"options":{"priority":"5","delaySeconds":60,"singletonKey":"u1"},"extra":true}"#)
+            assert made.status == 201
+            let id = made.data<Queued>()?.job_id
+            assert id.len() == 36
+            assert made.body == body("{\"jobId\":\"$id\",\"jobName\":\"send-email\",\"data\":{\"to\":\"a@b.c\"}}")
+            std.test.assert_eq("job", groot.testing.get("/api/v1/jobs/$id", me).body, body("{\"id\":\"$id\",\"name\":\"send-email\",\"data\":{\"to\":\"a@b.c\"},\"state\":\"created\",\"priority\":5,\"retryLimit\":3,\"retryCount\":0,\"retryDelay\":60,\"runAt\":\"2026-12-20T10:01:00.000Z\",\"startedAt\":null,\"completedAt\":null,\"createdAt\":\"2026-12-20T10:00:00.000Z\",\"output\":null,\"error\":null,\"singletonKey\":\"u1\"}"))
+            let none = groot.testing.get("/api/v1/jobs/nope", me)
+            assert none.status == 404 && none.body == refusal("JOB_NOT_FOUND", "Job not found: nope")
+            // The same key gives the same job, and no data gives no `data`.
+            let again = groot.testing.call(.Post, "/api/v1/jobs", me, r#"{"jobName":"send-email","options":{"singletonKey":"u1"}}"#)
+            assert again.body == body("{\"jobId\":\"$id\",\"jobName\":\"send-email\"}")
+        }
+    }
+}
+
+test "what a request may not ask for" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Wake.None, SeenHere, TestJobs, Site } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let me = groot.testing.sign_in()?
+            let r = groot.testing.call(.Post, "/api/v1/jobs", me, r#"{"jobName":"","options":{"retryLimit":101,"priority":1.5,"delaySeconds":"soon","singletonKey":""}}"#)
+            assert r.status == 400
+            std.test.assert_eq("details", r.body, r#"{"success":false,"error":{"code":"VALIDATION_ERROR","message":"Validation failed","details":{"jobName":["Too small: expected string to have >=1 characters"],"options.retryLimit":["Too big: expected number to be <=100"],"options.priority":["Invalid input: expected int, received number"],"options.delaySeconds":["Invalid input: expected number, received NaN"],"options.singletonKey":["Too small: expected string to have >=1 characters"]}}}"#)
+            assert groot.testing.call(.Post, "/api/v1/jobs", me, "{}").body.contains(r#""jobName":["Invalid input: expected string, received undefined"]"#)
+            assert groot.testing.call(.Post, "/api/v1/jobs", me, "{").body.contains("Invalid JSON body")
+            // Odd numbers are refused, not trapped on.
+            for n in ["1e400", "-1e400", "1e19", "-1", "\"NaN\"", "\"inf\"", "true", "{}", "[1]", "\"\\ud800\""] {
+                let odd = groot.testing.call(.Post, "/api/v1/jobs", me, "{\"jobName\":\"a\",\"options\":{\"delaySeconds\":$n}}")
+                std.test.assert_eq(n, odd.status, 400)
+            }
+            let null = groot.testing.call(.Post, "/api/v1/jobs", me, r#"{"jobName":"a","data":null,"options":{"delaySeconds":null,"retryLimit":" 7 "}}"#)
+            assert null.status == 201 && null.body.contains(r#""data":null"#)
+
+            assert groot.testing.call(.Post, "/api/v1/jobs/bulk-rerun", me, "{}").body.contains(r#""jobIds":["Invalid input: expected array, received undefined"]"#)
+            assert groot.testing.call(.Post, "/api/v1/jobs/bulk-rerun", me, r#"{"jobIds":[]}"#).body.contains(r#""jobIds":["Too small: expected array to have >=1 items"]"#)
+            assert groot.testing.call(.Post, "/api/v1/jobs/bulk-rerun", me, r#"{"jobIds":["a",""]}"#).body.contains(r#""jobIds.1":["#)
+            let many = std.text.join(Vec.filled(501, "\"a\""), ",")
+            assert groot.testing.call(.Post, "/api/v1/jobs/bulk-rerun", me, "{\"jobIds\":[$many]}").body.contains("expected array to have <=500 items")
+        }
+    }
+}
+
+test "list, filter, count and purge" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Wake.None, SeenHere, TestJobs, Site } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let me = groot.testing.sign_in()?
+            let a = add("ok", NoData {})?
+            go_to(1_000)
+            let _ = add("flaky", NoData {}, retry_limit: .Some(0))?
+            assert run_due().claimed == 2
+            go_to(3_600_000)
+            let _ = add("report_100%", NoData {})?
+
+            assert groot.testing.get("/api/v1/jobs/stats", me).body == body(r#"{"created":1,"active":0,"completed":1,"failed":1,"cancelled":0}"#)
+            assert groot.testing.get("/api/v1/jobs/available", me).body == body(r#"{"jobs":["broken","cancels","deletes","flaky","ok","refused","report_100%","send","slow"]}"#)
+
+            let cases: Vec<(str, str)> = [
+                ("", "report_100%,flaky,ok/3"),
+                ("?limit=1&offset=1", "flaky/3"),
+                ("?state=completed", "ok/1"),
+                ("?state=&name=flaky", "flaky/1"),
+                ("?search=OK", "ok/1"),
+                ("?search=${a[0..8]}", "ok/1"),
+                // Not wildcards.
+                ("?search=_100%25", "report_100%/1"),
+                ("?search=o_", "/0"),
+                ("?startDate=2026-12-20T10:30:00.000Z&endDate=2026-12-20T11:00:00.000Z", "report_100%/1"),
+                ("?startDate=2026-12-20T10:30", "report_100%/1"),
+                ("?endDate=2026-12-20", "/0"),
+                ("?startDate=2026-12-20T12:00:00%2B02:00&limit=10", "report_100%,flaky,ok/3"),
+            ]
+            for (query, want) in cases {
+                let page = groot.testing.get("/api/v1/jobs$query", me).data<Page>()?
+                std.test.assert_eq(query, "${std.text.join(page.jobs.map { j => j.name.clone() }, ",")}/${page.total}", want)
+            }
+            let states = "Valid states: created, active, completed, failed, cancelled"
+            assert groot.testing.get("/api/v1/jobs?state=bogus", me).body == refusal("BAD_REQUEST", "Invalid job state: bogus. $states")
+            assert groot.testing.get("/api/v1/jobs?startDate=yesterday", me).body == refusal("BAD_REQUEST", "Invalid startDate: yesterday")
+            for bad in ["2026-13-01", "2026-01-01T25:00", "9999999999", "2026-01-01Té:00", "éééééééé"] {
+                let r = groot.testing.get("/api/v1/jobs?endDate=$bad", me)
+                std.test.assert_eq(bad, r.status, 400)
+            }
+            // Times are nanoseconds inside Blood, which reach from 1678 to 2261.
+            for far in ["9999-12-31T23:59", "0001-01-01T00:00", "9999-12-31", "0000-01-01"] {
+                std.test.assert_eq(far, groot.testing.get("/api/v1/jobs?startDate=$far", me).status, 400)
+            }
+            let low = groot.testing.get("/api/v1/jobs?limit=0", me)
+            assert low.status == 400 && low.body.contains(r#""details":{"limit":["Too small: expected number to be >=1"]}"#)
+            assert groot.testing.get("/api/v1/jobs?limit=501&offset=x", me).body.contains(r#""offset":["Invalid input: expected number, received NaN"]"#)
+            assert groot.testing.get("/api/v1/jobs?search=%zz", me).status == 400
+
+            assert groot.testing.call(.Delete, "/api/v1/jobs/state/failed", me).body == body(r#"{"count":1}"#)
+            assert groot.testing.call(.Delete, "/api/v1/jobs/state/nope", me).body == refusal("BAD_REQUEST", "Invalid job state: nope. $states")
+        }
+    }
+}
+
+test "what a person can do to a job" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Wake.None, SeenHere, TestJobs, Site } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let me = groot.testing.sign_in()?
+            let done = add("ok", "x", priority: 3, retry_limit: .Some(7))?
+            assert run_due().completed == 1
+            let queued = add("ok", NoData {}, delay_seconds: 60)?
+            let yes = body(r#"{"success":true}"#)
+
+            let no = groot.testing.call(.Post, "/api/v1/jobs/$done/cancel", me)
+            assert no.status == 400 && no.body == refusal("JOB_ACTION_NOT_ALLOWED", "Cannot cancel a completed job (allowed from: created, active)")
+            assert groot.testing.call(.Post, "/api/v1/jobs/nope/retry", me).body == refusal("JOB_NOT_FOUND", "Job not found: nope")
+            assert groot.testing.call(.Post, "/api/v1/jobs/$queued/cancel", me).body == yes
+            assert get(queued)?.completed_at == .Some(at(T0))
+            assert groot.testing.call(.Post, "/api/v1/jobs/$queued/resume", me).body == yes
+            assert get(queued)?.completed_at is .None
+            assert groot.testing.call(.Post, "/api/v1/jobs/$queued/cancel", me).body == yes
+            assert groot.testing.call(.Post, "/api/v1/jobs/$queued/retry", me).body == yes
+
+            let copy = groot.testing.call(.Post, "/api/v1/jobs/$done/rerun", me).data<Rerun>()?.new_job_id
+            let job = get(copy)?
+            assert copy != done && job.state is .Created && job.data == "\"x\"" && job.priority == 3 && job.retry_limit == 7 && job.retry_count == 0
+
+            let bulk = groot.testing.call(.Post, "/api/v1/jobs/bulk-rerun", me, "{\"jobIds\":[\"$done\",\"$queued\",\"nope\"]}")
+            let went = bulk.data<Vec<RerunResult>>()?
+            assert went.len() == 3 && went[0].success && went[0].new_job_id is .Some(_)
+            assert went[1].error == .Some("Cannot rerun a created job (allowed from: completed, failed)")
+            assert bulk.body.ends_with(r#"{"jobId":"nope","success":false,"error":"Job not found: nope"}]}"#)
+
+            let lines = groot.testing.get("/api/v1/jobs/$done/logs", me).data<Vec<LogLine>>()?
+            assert lines.len() == 3 && lines[1].level == "warn" && lines[1].message == "careful" && lines[1].data == r#"{"n":2}"#
+            assert lines[1].job_name == .Some("ok") && lines[1].job_id == done && lines[1].timestamp == at(T0)
+            let after = groot.testing.get("/api/v1/jobs/$done/logs?afterId=${lines[1].id}", me)
+            assert after.body.contains(r#""message":"Job ok completed""#) && !after.body.contains("careful")
+            assert groot.testing.get("/api/v1/jobs/$done/logs?afterId=1e300", me).status == 400
+
+            assert groot.testing.call(.Delete, "/api/v1/jobs/$done", me).body == yes
+            assert groot.testing.get("/api/v1/jobs/$done/logs", me).body == body("[]")
+            assert groot.testing.call(.Delete, "/api/v1/jobs/$done", me).status == 404
+        }
+    }
+}
+
+test "schedules over HTTP" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Wake.None, SeenHere, TestJobs, Site } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let me = groot.testing.sign_in()?
+            assert groot.testing.get("/api/v1/jobs/schedule", me).body == body("[]")
+            let bad = groot.testing.call(.Post, "/api/v1/jobs/schedule", me, r#"{"jobName":"digest","cron":"not a cron"}"#)
+            assert bad.status == 400 && bad.body == refusal("JOB_SCHEDULE_VALIDATION_ERROR", r#"Invalid cron expression: "not a cron" has 3 fields; five or six space-separated fields are required"#)
+            let zone = groot.testing.call(.Post, "/api/v1/jobs/schedule", me, r#"{"jobName":"digest","cron":"@daily","options":{"timezone":"Mars/Olympus"}}"#)
+            assert zone.body == refusal("JOB_SCHEDULE_VALIDATION_ERROR", r#"Invalid cron expression: invalid time zone "Mars/Olympus""#)
+            assert groot.testing.call(.Post, "/api/v1/jobs/schedule", me, r#"{"cron":""}"#).body.contains(r#""details":{"jobName":["Invalid input: expected string, received undefined"],"cron":["Too small: expected string to have >=1 characters"]}"#)
+
+            let want = r#"{"name":"digest","cron":"0 3 * * *","data":{"days":30},"timezone":"Asia/Kolkata","lastRunAt":null,"createdAt":"2026-12-20T10:00:00.000Z","updatedAt":"2026-12-20T10:00:00.000Z"}"#
+            let made = groot.testing.call(.Post, "/api/v1/jobs/schedule", me, r#"{"jobName":"digest","cron":"0 3 * * *","data":{"days":30},"options":{"timezone":"Asia/Kolkata"}}"#)
+            assert made.status == 201 && made.body == body(want)
+            assert groot.testing.get("/api/v1/jobs/schedule", me).body == body("[$want]")
+            assert groot.testing.call(.Delete, "/api/v1/jobs/schedule/digest", me).body == body(r#"{"success":true}"#)
+            let gone = groot.testing.call(.Delete, "/api/v1/jobs/schedule/digest", me)
+            assert gone.status == 404 && gone.body == refusal("NOT_FOUND", "Schedule not found: digest")
+            // A name with a slash, as the UI sends it.
+            assert groot.testing.call(.Post, "/api/v1/jobs/schedule", me, r#"{"jobName":"a/b","cron":"@daily"}"#).status == 201
+            assert groot.testing.call(.Delete, "/api/v1/jobs/schedule/a%2Fb", me).body == body(r#"{"success":true}"#)
+        }
+    }
+}

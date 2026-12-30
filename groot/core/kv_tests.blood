@@ -1,0 +1,204 @@
+namespace groot.kv
+
+@derive(std.Json, Eq, Show)
+priv struct Point { x: i64, y: i64 }
+
+priv fn ms(n: i64) -> std.time.Duration { std.time.Duration { ns: n * 1_000_000 } }
+
+priv fn tables() needs { sql.Db, std.Log } fails { sql.Error } { let _ = groot.db.migrate([])? }
+
+test "set and get, until it expires" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test } {
+            provide { sql.sqlite.Memory } {
+                tables()?
+                set("a", Point { x: 1, y: 2 }, 60_000)?
+                assert get<Point>("a")? == .Some(Point { x: 1, y: 2 })
+                assert get_text("a")? == .Some("{\"x\":1,\"y\":2}")
+                std.sys.Clock.Test.advance(ms(59_999))
+                assert get<Point>("a")? is .Some(_)
+                std.sys.Clock.Test.advance(ms(1))
+                assert get<Point>("a")? is .None
+                assert get_text("a")? is .None
+                assert get<Point>("never set")? is .None
+            }
+        }
+    }
+}
+
+test "set replaces the value and its expiry" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test } {
+            provide { sql.sqlite.Memory } {
+                tables()?
+                set("a", 1i64, 1_000)?
+                set("a", 2i64, 0)?
+                std.sys.Clock.Test.advance(ms(1_000_000))
+                assert get<i64>("a")? == .Some(2)
+                set_text("a", "[1,2]", 1_000)?
+                assert get<Vec<i64>>("a")? == .Some([1, 2])
+                std.sys.Clock.Test.advance(ms(1_000))
+                assert get_text("a")? is .None
+            }
+        }
+    }
+}
+
+test "a value of another type is an error, not a trap" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+            tables()?
+            set("a", "text", 0)?
+            let wrong = try get<i64>("a")
+            assert wrong is .Err(.Decode)
+            for bad in ["", "{", "\u{0}", "nul"] {
+                set_text("a", bad, 0)?
+                let r = try get<Point>("a")
+                assert r is .Err(.Decode)
+                let t = try take<Point>("a")
+                assert t is .Err(.Decode)
+            }
+        }
+    }
+}
+
+test "add writes only when the key is free" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test } {
+            provide { sql.sqlite.Memory } {
+                tables()?
+                assert add("k", "first", 1_000)?
+                assert !add("k", "second", 1_000)?
+                assert get<str>("k")? == .Some("first")
+                std.sys.Clock.Test.advance(ms(1_000))
+                assert add("k", "third", 0)?
+                assert get<str>("k")? == .Some("third")
+                std.sys.Clock.Test.advance(ms(1_000_000))
+                assert !add("k", "fourth", 0)?
+                assert get<str>("k")? == .Some("third")
+            }
+        }
+    }
+}
+
+test "delete says whether there was a key" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+            tables()?
+            set("k", true, 0)?
+            assert delete("k")?
+            assert !delete("k")?
+            assert get<bool>("k")? is .None
+        }
+    }
+}
+
+test "take hands a value out once, and never an expired one" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test } {
+            provide { sql.sqlite.Memory } {
+                tables()?
+                set("c", "abc", 1_000)?
+                assert take<str>("c")? == .Some("abc")
+                assert take<str>("c")? is .None
+                set("c", "late", 1_000)?
+                std.sys.Clock.Test.advance(ms(1_000))
+                assert take<str>("c")? is .None
+            }
+        }
+    }
+}
+
+test "claim is granted once per interval" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test } {
+            provide { sql.sqlite.Memory } {
+                tables()?
+                std.sys.Clock.Test.advance(ms(1_700_000_000_000))
+                assert claim("housekeeping", 600_000)?
+                assert !claim("housekeeping", 600_000)?
+                std.sys.Clock.Test.advance(ms(540_000))
+                assert !claim("housekeeping", 600_000)?
+                std.sys.Clock.Test.advance(ms(60_000))
+                assert claim("housekeeping", 600_000)?
+                assert claim("another", 600_000)?
+            }
+        }
+    }
+}
+
+test "entries and clear follow the prefix's case, and % and _ are plain letters" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test } {
+            provide { sql.sqlite.Memory } {
+                tables()?
+                for k in ["a:2", "a:1", "A:3", "b:a:1", "a_%:1"] { set(k, k, 0)? }
+                set("a:old", 1i64, 1_000)?
+                std.sys.Clock.Test.advance(ms(1_000))
+                assert entries("a:")? == [Entry { key: "a:1", value: "\"a:1\"" }, Entry { key: "a:2", value: "\"a:2\"" }]
+                assert entries("a_%")?.len() == 1
+                assert entries("")?.len() == 5
+                assert clear("a:")? == 3
+                assert entries("")?.map { e => e.key.clone() } == ["A:3", "a_%:1", "b:a:1"]
+                assert clear("a:")? == 0
+            }
+        }
+    }
+}
+
+test "purge_expired leaves the live keys" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test } {
+            provide { sql.sqlite.Memory } {
+                tables()?
+                set("gone", 1i64, 1_000)?
+                set("later", 1i64, 2_000)?
+                set("kept", 1i64, 0)?
+                assert purge_expired()? == 0
+                std.sys.Clock.Test.advance(ms(1_000))
+                assert purge_expired()? == 1
+                assert purge_expired()? == 0
+                assert entries("")?.map { e => e.key.clone() } == ["kept", "later"]
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Step { Add, Take, Claim }
+
+priv fn wins(step: Step, key: str, i: u64) -> bool needs { sql.Db, std.sys.Clock } {
+    match step {
+        .Add => add(key, i, 0) catch { _ => false },
+        .Take => (take<u64>(key) catch { _ => return false }) is .Some(_),
+        .Claim => claim(key, 60_000) catch { _ => false },
+    }
+}
+
+/// How many of eight tasks, all started at once, win `step`.
+priv fn winners(step: Step, key: str) -> u64 needs { sql.Db, std.sys.Clock, std.tasks.Tasks } {
+    let won: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for i in 0..8 { tasks.push_linear(fork { wins(step, key, i) }) }
+        for t in move tasks { if t.join_ok() { won += 1 } }
+    }
+    won
+}
+
+test "of eight callers at once, one wins add, take and claim" {
+    provide { std.sys.Host, std.Log.Null } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("kv.db")?
+        provide { std.tasks.PoolTasks, sql.sqlite.Open(path, readers: 4) } {
+            tables()?
+            for round in 0..20 {
+                let key = "k$round"
+                assert winners(.Add, key) == 1
+                assert winners(.Take, key) == 1
+                assert winners(.Claim, key) == 1
+            }
+        }
+    }
+}

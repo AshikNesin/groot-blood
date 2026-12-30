@@ -1,0 +1,33 @@
+namespace app.todos
+
+test "the todo jobs clean up, count, and refuse bad data" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.jobs.Wake.None, Jobs } {
+            let _ = groot.db.migrate(app.migrations.ALL())?
+            let now = groot.time.now_ms()
+            for age in [40i64, 20, 1] {
+                let done = now - age * 86_400_000
+                let _ = sql"INSERT INTO todos (title, completed, completed_at, created_at, updated_at) VALUES ('done', 1, $done, 0, 0)".exec()?
+            }
+            let _ = sql"INSERT INTO todos (title, created_at, updated_at) VALUES ('open', 0, 0)".exec()?
+
+            let first = groot.jobs.add("todo-cleanup", groot.jobs.NoData {})?
+            assert groot.jobs.run_due().completed == 1
+            assert groot.jobs.get(first)?.output == r#"{"deleted":1,"daysToKeep":30}"#
+            let second = groot.jobs.add("todo-cleanup", Cleanup { days_to_keep: .Some(10) })?
+            let count = groot.jobs.add("todo-summary", groot.jobs.NoData {}, priority: -1)?
+            assert groot.jobs.run_due(1).completed == 1
+            assert groot.jobs.run_due().completed == 1
+            assert groot.jobs.get(second)?.output == r#"{"deleted":1,"daysToKeep":10}"#
+            assert groot.jobs.get(count)?.output == r#"{"total":2,"completed":1,"pending":1}"#
+            assert groot.jobs.logs(count)?[1].message == "Todo summary generated"
+
+            // Data from the dashboard can be anything. None of it may end the process.
+            for bad in ["9223372036854775807", "-1", "\"x\"", "1e999", "[]"] {
+                let _ = groot.jobs.add_text("todo-cleanup", "{\"daysToKeep\":$bad}", groot.jobs.Options { retry_limit: .Some(0) })?
+            }
+            assert groot.jobs.run_due().failed == 5
+            assert sql"SELECT COUNT(*) FROM todos".scalar<i64>()? == 2
+        }
+    }
+}

@@ -1,0 +1,350 @@
+namespace groot.jobs
+
+/// 2026-12-20T10:00:00Z.
+priv const T0: i64 = 1_797_760_800_000
+
+/// What the test handlers were given, in order.
+priv shareable service Seen { fn add(text: str); fn all() -> Vec<str> }
+priv layer SeenHere: Seen {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    defer drop_ids(move lines)
+    fn add(text: str) { lines.with { mut l => l.push(text.clone()) } }
+    fn all() -> Vec<str> { lines.with { mut l => l.clone() } }
+}
+
+@derive(std.Json)
+priv struct Mail { to: str = "nobody" }
+@derive(std.Json)
+priv struct Sent { sent: i64 }
+
+priv layer TestJobs: Handlers needs { Seen, sql.Db, Wake, std.sys.Clock, std.Log } {
+    fn names() -> Vec<str> { ["send", "ok", "flaky", "refused", "broken", "cancels", "deletes", "slow"] }
+    fn run(job: Job) -> str fails { Failed, sql.Error, http.Answered } {
+        Seen.add("${job.name} ${job.data} ${job.attempt()}")
+        match job.name {
+            "send" => {
+                let mail = job.payload<Mail>()?
+                job.info("sending", [.Str("to", mail.to), .Int("n", -1), .Bool("urgent", true)])
+                output(Sent { sent: 1 })
+            },
+            "ok" => { job.warn("careful", [.Int("n", 2)]); "" },
+            "flaky" => fail failed("smtp down"),
+            "refused" => fail groot.api.not_found("No such user"),
+            "broken" => { let _ = sql"SELECT nothing FROM nowhere".scalar<i64>()?; "" },
+            "cancels" => { let _ = cancel(job.id)?; "1" },
+            "deletes" => { delete(job.id)?; job.info("after"); "" },
+            "slow" => { std.sys.Clock.sleep(std.time.millis(200)); "" },
+            _ => fail unknown(job),
+        }
+    }
+}
+
+priv fn at(ms: i64) -> groot.time.Time { groot.time.Time.at(ms) }
+
+/// Sets the test clock to `ms` after T0.
+priv fn go_to(ms: i64) needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.millis(T0 + ms - groot.time.now_ms()))
+}
+
+priv fn lines(id: str) -> Vec<str> needs { sql.Db, std.Log } fails { http.Answered } {
+    logs(id)?.map { l => "${l.level}: ${l.message}" }
+}
+
+test "a job that works keeps its output and its log" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, Wake.None, SeenHere, TestJobs } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let id = add("send", Mail { to: "ada@example.com" })?
+            assert run_due() == Tick { claimed: 1, completed: 1 }
+            assert Seen.all() == [r#"send {"to":"ada@example.com"} 1"#]
+            let job = get(id)?
+            assert job.state is .Completed && job.output == r#"{"sent":1}"# && job.error is .None
+            assert job.started_at == .Some(at(T0)) && job.completed_at == .Some(at(T0))
+            assert lines(id)? == ["info: Starting job send", "info: sending", "info: Job send completed"]
+            let all = logs(id)?
+            assert all[0].data == r#"{"data":{"to":"ada@example.com"},"attempt":1}"#
+            assert all[1].data == r#"{"to":"ada@example.com","n":-1,"urgent":true}"#
+            let after = logs(id, all[1].id)?
+            assert after.len() == 1 && after[0].message == "Job send completed"
+            // Queued with nothing, the payload has its defaults. The wrong shape is a failed try.
+            let empty = add("send", NoData {})?
+            let wrong = add_text("send", "[1]", Options { retry_limit: .Some(0) })?
+            let null = add_text("send", "null", Options {})?
+            assert null.data == "null"
+            assert run_due() == Tick { claimed: 3, completed: 2, failed: 1 }
+            assert get(empty)?.state is .Completed
+            assert (get(wrong.id)?.error ?? "").starts_with("job data: ")
+        }
+    }
+}
+
+test "a job that fails waits twice as long each time, then stops" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, Wake.None, SeenHere, TestJobs } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let id = add("flaky", NoData {}, retry_limit: .Some(2), retry_delay_seconds: .Some(10))?
+            assert run_due() == Tick { claimed: 1, retried: 1 }
+            let job = get(id)?
+            assert job.state is .Created && job.retry_count == 1 && job.run_at == at(T0 + 10_000)
+            assert job.error == .Some("smtp down") && job.started_at is .None && job.completed_at is .None
+
+            go_to(9_000)
+            assert run_due().claimed == 0
+            go_to(10_000)
+            assert run_due().retried == 1
+            job = get(id)?
+            assert job.retry_count == 2 && job.run_at == at(T0 + 30_000)
+
+            go_to(30_000)
+            assert run_due() == Tick { claimed: 1, failed: 1 }
+            job = get(id)?
+            assert job.state is .Failed && job.retry_count == 2 && job.completed_at == .Some(at(T0 + 30_000)) && job.error == .Some("smtp down")
+            assert Seen.all() == ["flaky {} 1", "flaky {} 2", "flaky {} 3"]
+            assert lines(id)?.filter { l => l == "error: Job flaky failed" }.len() == 3
+
+            // A retry by hand gives one more try, not a new set.
+            job = retry(id)?
+            assert job.state is .Created && job.retry_count == 2 && job.error is .None && job.completed_at is .None
+            assert run_due().failed == 1
+        }
+    }
+}
+
+test "every kind of failure is stored" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, Wake.None, SeenHere, TestJobs } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let refused = add("refused", NoData {}, retry_limit: .Some(0))?
+            let broken = add("broken", NoData {}, retry_limit: .Some(0))?
+            assert run_due().failed == 2
+            assert get(refused)?.error == .Some("No such user")
+            assert (get(broken)?.error ?? "").starts_with("database: ")
+        }
+    }
+}
+
+test "a job cancelled or deleted while it runs stays so" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, Wake.None, SeenHere, TestJobs } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let cancelled = add("cancels", NoData {})?
+            let deleted = add("deletes", NoData {})?
+            assert run_due() == Tick { claimed: 2 }
+            let job = get(cancelled)?
+            assert job.state is .Cancelled && job.output == "null"
+            assert logs(deleted)?.is_empty()
+            assert sql"SELECT COUNT(*) FROM jobs".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "a job left active is tried again after the timeout" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, Wake.None, SeenHere, TestJobs } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let id = add("ok", NoData {}, retry_limit: .Some(1), retry_delay_seconds: .Some(60))?
+            // A process claims it and dies.
+            let lost = claim(1, [])?
+            assert lost.len() == 1
+            go_to(299_000)
+            assert run_due() == Tick {}
+            assert get(id)?.state is .Active
+            go_to(301_000)
+            // The process that runs it leaves it alone.
+            recover([id.clone()])?
+            assert get(id)?.state is .Active
+            assert run_due() == Tick {}
+            let job = get(id)?
+            assert job.state is .Created && job.retry_count == 1 && job.error == .Some("Timed out while active")
+            assert job.run_at == at(T0 + 361_000) && job.started_at is .None
+            assert lines(id)? == ["error: Job ok timed out"]
+
+            // If that process was only slow, what it writes now is dropped.
+            assert run_job(lost[0]) is .Dropped
+            assert get(id)?.state is .Created
+            go_to(361_000)
+            assert run_due() == Tick { claimed: 1, completed: 1 }
+
+            // Out of retries, it fails.
+            let last = add("ok", NoData {}, retry_limit: .Some(0))?
+            assert claim(1, [])?.len() == 1
+            go_to(700_000)
+            assert run_due() == Tick {}
+            assert get(last)?.state is .Failed
+        }
+    }
+}
+
+test "a schedule queues its job when it is due" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, Wake.None, SeenHere, TestJobs } {
+            let _ = groot.db.migrate([])?
+            let minute: i64 = 60_000
+            go_to(15 * minute)
+            let s = schedule("digest", "0 * * * *", r#"{"days":7}"#, "UTC")?
+            assert s.last_run_at is .None && s.created_at == at(T0 + 15 * minute)
+            go_to(60 * minute - 1_000)
+            assert run_due() == Tick {}
+            go_to(60 * minute)
+            assert run_due() == Tick { scheduled: 1 }
+            let job = list(Filter { name: "digest" })?.jobs[0].clone()
+            assert job.data == r#"{"days":7}"# && job.run_at == at(T0 + 60 * minute) && job.retry_limit == 3
+            go_to(60 * minute + 30_000)
+            assert run_due() == Tick {}
+            // 12:00, 13:00 and 14:00 were missed: one job.
+            go_to(250 * minute)
+            assert run_due() == Tick { scheduled: 1 }
+            assert list(Filter { name: "digest" })?.total == 2
+            // Changing it keeps when it last ran.
+            let changed = schedule("digest", "*/5 * * * *")?
+            assert changed.last_run_at == .Some(at(T0 + 250 * minute)) && changed.cron == "*/5 * * * *" && changed.timezone is .None && changed.data == "null"
+            // One that can't be read is skipped and the others still run.
+            let _ = sql"UPDATE job_schedules SET cron = 'nonsense'".exec()?
+            let _ = schedule("other", "* * * * *")?
+            go_to(251 * minute)
+            assert run_due() == Tick { scheduled: 1 }
+            unschedule("other")?
+            assert schedules()?.len() == 1
+        }
+    }
+}
+
+test "old jobs and expired values are cleaned up every ten minutes" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, Wake.None, SeenHere, TestJobs } {
+            let _ = groot.db.migrate([])?
+            let day: i64 = 86_400_000
+            go_to(-8 * day)
+            let done = add("ok", NoData {})?
+            let bad = add("flaky", NoData {}, retry_limit: .Some(0))?
+            let cancelled = add("later", NoData {})?
+            let _ = cancel(cancelled)?
+            assert run_due() == Tick { claimed: 2, completed: 1, failed: 1 }
+            go_to(-6 * day)
+            let recent = add("ok", NoData {})?
+            assert run_due().completed == 1
+            groot.kv.set("old", 1i64, 60_000)?
+            groot.kv.set("kept", 1i64, 0)?
+            go_to(0)
+            assert run_due() == Tick {}
+            let left = list(Filter {})?.jobs.map { j => j.id.clone() }
+            assert left.len() == 2 && left.contains(bad) && left.contains(recent)
+            assert logs(done)?.is_empty() && !logs(bad)?.is_empty()
+            assert sql"SELECT COUNT(*) FROM kv WHERE key IN ('old', 'kept')".scalar<i64>()? == 1
+
+            // Not again before ten minutes have passed.
+            let _ = sql"UPDATE jobs SET completed_at = 0 WHERE id = $recent".exec()?
+            go_to(599_000)
+            let _ = run_due()
+            assert list(Filter {})?.total == 2
+            go_to(600_000)
+            let _ = run_due()
+            assert list(Filter {})?.total == 1
+        }
+    }
+}
+
+test "priority, delay and singleton keys" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, groot.testing.Conf, sql.sqlite.Memory, Wake.None, SeenHere, TestJobs } {
+            let _ = groot.db.migrate([])?
+            go_to(0)
+            let _ = add("ok", "low")?
+            let _ = add("ok", "high", priority: 5)?
+            let _ = add("ok", "later", delay_seconds: 60)?
+            let _ = add("unhandled", "waits")?
+            let first = add("ok", "once", singleton_key: "k")?
+            assert add("ok", "twice", singleton_key: "k")? == first
+            assert add("send", NoData {}, singleton_key: "k", delay_seconds: 90)? != first
+            assert run_due(2).claimed == 2
+            assert run_due() == Tick { claimed: 1, completed: 1 }
+            assert Seen.all() == [r#"ok "high" 1"#, r#"ok "low" 1"#, r#"ok "once" 1"#]
+            // Once it has ended the key is free.
+            let next = add("ok", "thrice", singleton_key: "k")?
+            assert next != first
+            // The database keeps the rule too: the old one can't go back while the new one waits.
+            let _ = sql"UPDATE jobs SET state = 'failed' WHERE id = $first".exec()?
+            let again = try retry(first)
+            assert again is .Err(_)
+            go_to(60_000)
+            assert run_due().claimed == 2
+        }
+    }
+}
+
+test "retries double up to a day" {
+    assert retry_delay_ms(60, 0) == 60_000
+    assert retry_delay_ms(60, 1) == 120_000
+    assert retry_delay_ms(60, 3) == 480_000
+    assert retry_delay_ms(3_600, 5) == 86_400_000
+    assert retry_delay_ms(1, 99) == 86_400_000
+    assert retry_delay_ms(std.i64.MAX, std.i64.MAX) == 86_400_000
+    assert retry_delay_ms(0, 4) == 0
+}
+
+/// Waits for a job to leave the queue. Real time.
+priv fn wait_for(id: str) -> State needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    for _ in 0..500 {
+        let state = get(id)?.state
+        if state is .Completed | .Failed { return state }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    get(id)?.state
+}
+
+priv layer Conf.Slow: groot.Conf {
+    fn env() -> groot.config.Env { groot.config.Env { mode: "test" } }
+    fn config() -> groot.config.Config {
+        let c = groot.config.Config {}
+        // Only a nudge can start a job within the test.
+        c.jobs.poll_ms = 600_000
+        c.jobs.batch_size = 4
+        c
+    }
+}
+
+/// Queues jobs while the runner works. Returns the id of one that is running.
+priv fn keep_it_busy() -> str needs {
+    sql.Db, groot.Conf, Wake, Seen, std.sys.Random, std.sys.Clock, std.Log, std.test.Asserts,
+} fails { http.Answered } {
+    let bad = add("flaky", NoData {}, retry_limit: .Some(0))?
+    assert wait_for(bad)? is .Failed
+    // A failure leaves the runner working.
+    let start = std.sys.Clock.now()
+    let ids: Vec<str> = []
+    for _ in 0..8 { ids.push(add("slow", NoData {})?) }
+    for id in ids { assert wait_for(id)? is .Completed }
+    // Eight of 200 ms, four at a time.
+    assert std.sys.Clock.now() - start < 1_400_000_000
+    assert Seen.all().len() == 9
+    let last = add("slow", NoData {})?
+    while get(last)?.state is .Created { std.sys.Clock.sleep(std.time.millis(5)) }
+    last
+}
+
+test "the runner starts a queued job at once, several at a time, and stops" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+        provide { Conf.Slow, sql.sqlite.Memory, Wake.Live, SeenHere, TestJobs, Runner } {
+            let _ = groot.db.migrate([])?
+            let stop = std.sync.WaitFlag.new()
+            defer stop.close()
+            let last = scope {
+                let runner = fork { groot.Background.run(stop) }
+                let last = try keep_it_busy()
+                stop.notify_all()
+                runner.join_ok()
+                last
+            }
+            // One that has started when the server stops gets to finish.
+            assert get(last?)?.state is .Completed
+            let after = add("ok", NoData {})?
+            std.sys.Clock.sleep(std.time.millis(30))
+            assert get(after)?.state is .Created
+        }
+    }
+}

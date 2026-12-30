@@ -1,0 +1,162 @@
+/// The changes the runner makes to the queue.
+namespace groot.jobs
+
+/// Retries never wait longer than a day.
+priv const MAX_RETRY_DELAY_MS: i64 = 86_400_000
+
+/// The error on a job that was `active` for too long.
+priv const TIMED_OUT: str = "Timed out while active"
+
+/// The only place a job is inserted. With a singleton key that a waiting or running job of the
+/// same name holds, returns that job.
+priv fn enqueue(name: str, data: str, o: Options) -> Job needs {
+    sql.Db, groot.Conf, Wake, std.sys.Random, std.sys.Clock, std.Log,
+} fails { sql.Error } {
+    if holder(name, o.singleton_key)? is .Some(job) { return job }
+    let settings = groot.Conf.config().jobs
+    let id = std.Uuid.v4() catch { _ => fail sql.Error.Internal }
+    let now = groot.time.now_ms()
+    let made = try sql"INSERT INTO jobs (id, name, data, state, priority, retry_limit, retry_count, retry_delay, run_at, created_at, singleton_key)
+        VALUES (${id.text()}, $name, ${or_null(data, "null")}, 'created', ${o.priority}, ${o.retry_limit ?? settings.retry_limit}, 0,
+            ${o.retry_delay_seconds ?? settings.retry_delay_ms / 1000}, ${now + o.delay_seconds * 1000}, $now, ${or_null(o.singleton_key, "")})
+        RETURNING ${sql.frag(COLUMNS)}".returning_one<Job>()
+    match made {
+        .Ok(job) => {
+            std.Log.info("job queued", [.Str("jobId", job.id), .Str("jobName", name)])
+            if o.delay_seconds <= 0 { Wake.nudge() }
+            job
+        },
+        .Err(e) => {
+            // Another request took the key between the look and the insert: its job is the one.
+            if e is .UniqueViolation { if holder(name, o.singleton_key)? is .Some(job) { return job } }
+            fail e
+        },
+    }
+}
+
+priv fn holder(name: str, key: str) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    if key.is_empty() { return .None }
+    sql"SELECT ${sql.frag(COLUMNS)} FROM jobs WHERE name = $name AND singleton_key = $key AND state IN ('created', 'active')".query_opt<Job>()?
+}
+
+/// A time as its column stores it.
+priv fn ms(t: Option<groot.time.Time>) -> Option<i64> { t.map { move t => t.ms } }
+
+/// Deletes the jobs that match, with their logs. Every delete goes through here, so no log is
+/// left without its job.
+priv fn delete_where(matching: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"DELETE FROM job_logs WHERE job_id IN (SELECT id FROM jobs WHERE $matching)")?
+        tx.exec(sql"DELETE FROM jobs WHERE $matching")?
+    }?
+}
+
+/// Moves up to `limit` due jobs the app can run to `active`, the most urgent first. Leaves out
+/// the ids in `busy`.
+priv fn claim(limit: i64, busy: Vec<str>) -> Vec<Job> needs { sql.Db, Handlers, std.sys.Clock } fails { sql.Error } {
+    let names = Handlers.names()
+    if names.is_empty() || limit <= 0 { return [] }
+    let now = groot.time.now_ms()
+    let free = if busy.is_empty() { sql"1 = 1" } else { sql"id NOT IN ${sql.list(busy)}" }
+    let jobs = sql"UPDATE jobs SET state = 'active', started_at = $now WHERE state = 'created' AND id IN (
+            SELECT id FROM jobs WHERE state = 'created' AND run_at <= $now AND name IN ${sql.list(names)} AND $free
+            ORDER BY priority DESC, run_at, created_at, rowid LIMIT $limit)
+        RETURNING ${sql.frag(COLUMNS)}".returning_all<Job>()?
+    // RETURNING gives them in no order.
+    jobs.sort_by { (a: Job, b: Job) -> Ordering =>
+        if a.priority != b.priority { return b.priority.cmp(a.priority) }
+        if a.run_at.ms != b.run_at.ms { return a.run_at.ms.cmp(b.run_at.ms) }
+        a.created_at.ms.cmp(b.created_at.ms)
+    }
+    jobs
+}
+
+/// How long to wait before the next retry: the delay, doubled for each retry already made.
+priv fn retry_delay_ms(delay_seconds: i64, retries: i64) -> i64 {
+    let ms = std.num.clamp(delay_seconds, 0, MAX_RETRY_DELAY_MS / 1000) * 1000
+    let n = retries
+    while n > 0 && ms > 0 && ms < MAX_RETRY_DELAY_MS { ms *= 2; n -= 1 }
+    std.num.min(ms, MAX_RETRY_DELAY_MS)
+}
+
+/// Writes how a try ended, if that try is still the current one. Returns the job, or `.None`
+/// when it was cancelled, deleted or timed out in the meantime.
+priv fn finish(job: Job, set: sql.Query) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    let changed = sql"UPDATE jobs SET $set WHERE id = ${job.id} AND state = 'active' AND started_at IS ${ms(job.started_at)}
+        RETURNING ${sql.frag(COLUMNS)}".returning_opt<Job>()?
+    if changed is .None {
+        // A job deleted while it ran takes with it what its handler logged afterwards.
+        let _ = sql"DELETE FROM job_logs WHERE job_id = ${job.id} AND NOT EXISTS (SELECT 1 FROM jobs WHERE id = ${job.id})".exec()?
+    }
+    changed
+}
+
+priv fn succeed(job: Job, output: str) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    finish(job, sql"state = 'completed', completed_at = ${groot.time.now_ms()}, output = ${or_null(output, "null")}, error = NULL")?
+}
+
+/// A failed try: back to `created` after a wait while there are retries left, else `failed`.
+priv fn fail_try(job: Job, cause: str) -> Option<Job> needs { sql.Db, Wake, std.sys.Clock } fails { sql.Error } {
+    let now = groot.time.now_ms()
+    let next = if job.retry_count < job.retry_limit {
+        finish(job, sql"state = 'created', run_at = ${now + retry_delay_ms(job.retry_delay, job.retry_count)},
+            started_at = NULL, completed_at = NULL, retry_count = ${job.retry_count + 1}, error = $cause")?
+    } else {
+        finish(job, sql"state = 'failed', completed_at = $now, error = $cause")?
+    }
+    if next is .Some(j) { if j.state is .Created && j.run_at.ms <= now { Wake.nudge() } }
+    next
+}
+
+/// Fails the try of each job that has been `active` for longer than the timeout: the process
+/// that ran it crashed or hangs. The ids in `busy` are running here and are left alone.
+priv fn recover(busy: Vec<str>) needs { sql.Db, groot.Conf, Wake, std.sys.Clock, std.Log } fails { sql.Error } {
+    let cutoff = groot.time.now_ms() - groot.Conf.config().jobs.active_timeout_ms
+    for job in sql"SELECT ${sql.frag(COLUMNS)} FROM jobs WHERE state = 'active' AND started_at < $cutoff".query_as<Job>()? {
+        if busy.contains(job.id) { continue }
+        // The line comes first, so whoever sees the new state also sees why.
+        job.error("Job ${job.name} timed out", [.Str("err", TIMED_OUT), .Int("attempt", job.attempt())])
+        let _ = fail_try(job, TIMED_OUT)?
+    }
+}
+
+priv fn all_schedules() -> Vec<Schedule> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(SCHEDULE_COLUMNS)} FROM job_schedules ORDER BY name".query_as<Schedule>()?
+}
+
+/// Queues a job for each schedule that came due since it last ran. Runs missed while the app
+/// was down become one job. Returns how many it queued.
+priv fn queue_scheduled() -> u64 needs {
+    sql.Db, groot.Conf, Wake, std.sys.Fs, std.sys.Random, std.sys.Clock, std.Log,
+} fails { sql.Error } {
+    let queued: u64 = 0
+    let now = groot.time.now_ms()
+    for s in all_schedules()? {
+        let next = next_run(s.cron, s.last_run_at ?? s.created_at, s.timezone ?? "") catch {
+            BadCron { message } => {
+                std.Log.error("a job schedule can't be read", [.Str("jobName", s.name), .Str("error", message)])
+                continue
+            },
+        }
+        let .Some(due) = next else { continue }
+        if due.ms > now { continue }
+        // Of two processes that see the same run, one changes the row.
+        let mine = sql"UPDATE job_schedules SET last_run_at = $now WHERE name = ${s.name} AND last_run_at IS ${ms(s.last_run_at)}".exec()?
+        if mine == 0 { continue }
+        let _ = enqueue(s.name, s.data, Options {})?
+        queued += 1
+    }
+    queued
+}
+
+priv const CLEANUP_EVERY_MS: i64 = 600_000
+priv const CLEANUP_KEY: str = "jobs:housekeeping:lastRunAt"
+
+/// Every ten minutes, across processes: deletes old completed and cancelled jobs and expired
+/// `kv` entries. Failed jobs stay until someone deletes them.
+priv fn clean_up() needs { sql.Db, groot.Conf, std.sys.Clock } fails { sql.Error } {
+    if !groot.kv.claim(CLEANUP_KEY, CLEANUP_EVERY_MS)? { return }
+    let cutoff = groot.time.now_ms() - groot.Conf.config().jobs.keep_completed_days * 86_400_000
+    let _ = delete_where(sql"state IN ('completed', 'cancelled') AND completed_at < $cutoff")?
+    let _ = groot.kv.purge_expired()?
+}

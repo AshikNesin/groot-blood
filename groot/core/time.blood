@@ -1,0 +1,60 @@
+/// The clock and the date form groot's JSON uses.
+namespace groot.time
+
+/// The current time in Unix milliseconds, the form every table stores.
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// A time as a Unix-milliseconds column, sent to the browser as JavaScript's
+/// `Date.toISOString()` (`2026-01-02T03:04:05.000Z`).
+@derive(Copy, Eq, Ord, Show)
+pub struct Time { pub ms: i64 }
+
+pub fn Time.at(ms: i64) -> Time { Time { ms } }
+
+/// `t` as `Date.toISOString()` writes it.
+pub fn Time.iso(t: Time) -> str {
+    let part = t.ms % 1000
+    if part < 0 { part += 1000 }
+    let secs = (t.ms - part) / 1000
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+    let head = text[0..19]
+    let ms = "${part + 1000}"
+    "$head.${ms[1..4]}Z"
+}
+
+/// Reads any RFC 3339 time.
+pub fn Time.parse(text: str) -> Time fails { std.Malformed } {
+    Time { ms: std.time.parse_rfc3339(text)?.ns / 1_000_000 }
+}
+
+impl std.Json for Time {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.iso()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Time fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Time fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        Time.parse(text) catch { _ => fail std.json.Bad { at: start, field: .None, expected: "date", found: .Str } }
+    }
+    fn absent() -> Time fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "date", found: .Missing } }
+}
+
+impl std.JsonSchema for Time {
+    fn json_schema() -> std.json.Value { std.json.Value.parse("{\"type\":\"string\"}") ?? .Null }
+}
+
+impl sql.FromVal for Time {
+    fn from_val(v: sql.Val) -> Time fails { sql.Error } { Time { ms: sql.FromVal.from_val(v)? } }
+}
+
+impl sql.Param for Time {
+    fn write_sql(x: Time, mut b: sql.QueryBuilder) { b.push_val(sql.Val.Int(x.ms)) }
+}
+
+test "times look like JavaScript's" {
+    assert Time.at(1_767_323_045_007).iso() == "2026-01-02T03:04:05.007Z"
+    assert Time.at(0).iso() == "1970-01-01T00:00:00.000Z"
+    assert std.json.encode(Time.at(1_767_323_045_007)) == "\"2026-01-02T03:04:05.007Z\""
+    assert std.json.decode<Time>("\"2026-01-02T03:04:05.007Z\"")? == Time.at(1_767_323_045_007)
+}

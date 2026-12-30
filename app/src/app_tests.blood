@@ -1,0 +1,79 @@
+namespace app
+
+test "todos: sign in, create, change, delete" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate(app.migrations.ALL())?
+            provide { groot.testing.Kit, Root.Live, Root.Http.App } {
+                let refused = groot.testing.get("/api/v1/todos")
+                assert refused.status == 401
+                assert refused.code() == "SESSION_INVALID"
+
+                let me = groot.testing.sign_in()?
+                let made = groot.testing.call(.Post, "/api/v1/todos", me, r#"{"title":"milk"}"#)
+                assert made.status == 201
+                let todo = made.data<app.todos.Todo>()?
+                assert todo.title == "milk" && !todo.completed
+
+                let done = groot.testing.call(.Put, "/api/v1/todos/${todo.id}", me, r#"{"completed":true}"#).data<app.todos.Todo>()?
+                assert done.completed && done.title == "milk" && done.completed_at is .Some(_)
+
+                assert groot.testing.get("/api/v1/todos", me).data<Vec<app.todos.Todo>>()?.len() == 1
+                assert groot.testing.call(.Delete, "/api/v1/todos/${todo.id}", me).status == 204
+                assert groot.testing.call(.Delete, "/api/v1/todos/${todo.id}", me).status == 404
+                assert groot.testing.get("/api/v1/todos/abc", me).code() == "BAD_REQUEST"
+            }
+        }
+    }
+}
+
+test "errors keep groot's shape" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate(app.migrations.ALL())?
+            provide { groot.testing.Kit, Root.Live, Root.Http.App } {
+                let me = groot.testing.sign_in()?
+                let empty = groot.testing.call(.Post, "/api/v1/todos", me, "{}")
+                assert empty.body == r#"{"success":false,"error":{"code":"VALIDATION_ERROR","message":"Validation failed","details":{"title":["Title is required"]}}}"#
+                let wrong = groot.testing.call(.Post, "/api/v1/todos", me, r#"{"title":5}"#)
+                assert wrong.status == 400
+                assert wrong.body == r#"{"success":false,"error":{"code":"VALIDATION_ERROR","message":"Validation failed","details":{"title":["Invalid input: expected string, received number"]}}}"#
+                assert groot.testing.call(.Post, "/api/v1/todos", me, "{").body.contains("Invalid JSON body")
+                let none = groot.testing.get("/api/v1/nope")
+                assert none.status == 404
+                assert none.body.contains("Cannot GET /api/v1/nope")
+                assert groot.testing.call(.Post, "/api/v1/todos", "$me\r\nSec-Fetch-Site: cross-site", "{}").status == 403
+            }
+        }
+    }
+}
+
+test "accounts: setup once, sign in, sign out" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate(app.migrations.ALL())?
+            provide { groot.testing.Kit, Root.Live, Root.Http.App } {
+                assert groot.testing.get("/api/v1/auth/setup").body.contains("\"needsSetup\":true")
+                let me = groot.testing.sign_in()?
+                let again = groot.testing.call(.Post, "/api/v1/auth/setup", "", r#"{"email":"b@example.com","password":"correct horse"}"#)
+                assert again.status == 403
+                let bad = groot.testing.call(.Post, "/api/v1/auth/login", "", r#"{"email":"ada@example.com","password":"nope"}"#)
+                assert bad.status == 401 && bad.code() == "UNAUTHORIZED"
+                let good = groot.testing.call(.Post, "/api/v1/auth/login", "", r#"{"email":"Ada@Example.com","password":"correct horse"}"#)
+                assert good.status == 200
+                assert (good.header("Set-Cookie") ?? "").contains("HttpOnly")
+                assert good.header("RateLimit-Remaining") is .Some(_)
+                assert groot.testing.get("/api/v1/auth/me", me).body.contains("\"isAdmin\":true")
+                assert groot.testing.call(.Post, "/api/v1/auth/logout", me).status == 200
+                assert groot.testing.get("/api/v1/auth/me", me).code() == "SESSION_INVALID"
+
+                let key = "X-Admin-Auth-Key: ${groot.config.DEV_ADMIN_AUTH_KEY}"
+                let user = r#"{"email":"c@example.com","password":"correct horse"}"#
+                assert groot.testing.call(.Post, "/api/v1/auth/users", "", user).status == 401
+                assert groot.testing.call(.Post, "/api/v1/auth/users", "X-Admin-Auth-Key: no", user).status == 403
+                assert groot.testing.call(.Post, "/api/v1/auth/users", key, user).status == 201
+                assert groot.testing.call(.Post, "/api/v1/auth/users", key, user).status == 409
+            }
+        }
+    }
+}

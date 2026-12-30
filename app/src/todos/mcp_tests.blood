@@ -1,0 +1,39 @@
+namespace app.todos
+
+test "an AI client works with the todos" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate(app.migrations.ALL())?
+            provide { groot.testing.Quiet, app.todos.Tools, groot.Kit.Live, app.Root.Live, app.Root.Http.App } {
+                let me = groot.testing.sign_in()?
+                let made = groot.testing.call(.Post, "/api/v1/mcp/keys", "$me\r\nContent-Type: application/json", "{\"name\":\"test\"}")
+                let key = "Authorization: Bearer ${made.data<Made>()?.secret}"
+
+                assert ask(key, "tools/call", r#"{"name":"create_todo","arguments":{"title":"from mcp"}}"#).contains(r#""structuredContent":{"id":1,"title":"from mcp","completed":false,"completedAt":null,"#)
+                assert ask(key, "tools/call", r#"{"name":"set_todo_completed","arguments":{"id":1,"completed":true}}"#).contains(r#""completed":true"#)
+                assert ask(key, "tools/call", r#"{"name":"list_todos"}"#).contains(r#""structuredContent":{"todos":[{"id":1,"#)
+
+                // What the model reads when it is wrong.
+                assert ask(key, "tools/call", r#"{"name":"set_todo_completed","arguments":{"id":99,"completed":true}}"#).contains(r#"{"content":[{"type":"text","text":"Todo not found"}],"isError":true}"#)
+                assert ask(key, "tools/call", r#"{"name":"create_todo","arguments":{"title":""}}"#).contains("title: Too small: expected string to have >=1 characters")
+                assert ask(key, "tools/call", r#"{"name":"set_todo_completed","arguments":{"id":0,"completed":true}}"#).contains("id: Too small: expected number to be >0")
+                assert ask(key, "tools/call", r#"{"name":"set_todo_completed","arguments":{"id":1e300,"completed":true}}"#).contains(r#""isError":true"#)
+
+                let tools = ask(key, "tools/list", "{}")
+                for name in ["whoami", "list_todos", "create_todo", "set_todo_completed"] { assert tools.contains("\"name\":\"$name\"") }
+                assert tools.contains(r#""inputSchema":{"type":"object","$schema":"https://json-schema.org/draft/2020-12/schema","properties":{"id":{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991},"completed":{"type":"boolean"}},"required":["id","completed"]}"#)
+                assert tools.contains(r#""properties":{"title":{"type":"string","minLength":1,"description":"What needs doing"}},"required":["title"]}"#)
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Made { secret: str }
+
+priv fn ask(key: str, method: str, params: str) -> str needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"
+    groot.testing.call(.Post, "/mcp", "$key\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream", body).body
+}

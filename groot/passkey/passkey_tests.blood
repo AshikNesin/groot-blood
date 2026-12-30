@@ -1,0 +1,475 @@
+namespace groot.passkey
+
+/// The test environment with room for more sign-ins than the default limit allows.
+priv layer Roomy: groot.Conf {
+    fn env() -> groot.config.Env {
+        groot.config.Env.parse([("APP_ENV", "test"), ("ORIGIN", "http://localhost:3000")]) catch { _ => groot.config.Env { mode: "test" } }
+    }
+    fn config() -> groot.config.Config {
+        let c = groot.config.Config.default(groot.config.Env { mode: "test" })
+        c.rate_limits.auth.max = 1000
+        c
+    }
+}
+
+@derive(std.Json)
+priv struct JustToken { token: str }
+@derive(std.Json)
+priv struct JustChallenge { challenge: str }
+
+priv const JSON: str = "Content-Type: application/json"
+
+priv fn post(path: str, me: str, body: str) -> groot.testing.Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} { groot.testing.call(.Post, "/api/v1/passkey$path", me, body) }
+
+priv fn challenge(path: str, me: str) -> str needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { std.json.Bad } { post(path, me, "").data<JustChallenge>()?.challenge }
+
+priv fn sign_up_challenge(me: str) -> str needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { std.json.Bad } { challenge("/register/options", me)? }
+
+priv fn sign_in_challenge() -> str needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { std.json.Bad } { challenge("/login/options", "")? }
+
+priv fn save(response: str, me: str) -> groot.testing.Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} { post("/register/verify", me, "{\"response\":$response}") }
+
+priv fn enter(response: str) -> groot.testing.Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} { post("/login/verify", "", "{\"response\":$response}") }
+
+/// A second account's header line.
+priv fn sign_in_eve() -> str needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} fails { std.json.Bad } {
+    let eve = r#"{"email":"eve@example.com","password":"correct horse"}"#
+    let _ = groot.testing.call(.Post, "/api/v1/auth/users", "$JSON\r\nX-Admin-Auth-Key: ${groot.config.DEV_ADMIN_AUTH_KEY}", eve)
+    "Authorization: Bearer ${groot.testing.call(.Post, "/api/v1/auth/login", JSON, eve).data<JustToken>()?.token}"
+}
+
+priv fn is_error(a: groot.testing.Answer, status: u16, code: str, message: str) -> bool {
+    a.status == status && a.body == "{\"success\":false,\"error\":{\"code\":\"$code\",\"message\":${std.json.encode(message)}}}"
+}
+
+priv const NOT_FOUND: str = "Challenge not found or expired"
+priv const REG_FAILED: str = "Passkey registration verification failed: "
+priv const AUTH_FAILED: str = "Passkey authentication verification failed"
+
+test "options have the shape the browser library reads" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                let r = post("/register/options", me, "")
+                let o = r.data<CreationOptions>()?
+                assert o.challenge.len() == 43 && o.user.id.len() == 43
+                assert r.body == "{\"success\":true,\"data\":{\"challenge\":\"${o.challenge}\",\"rp\":{\"name\":\"Groot\",\"id\":\"localhost\"},\"user\":{\"id\":\"${o.user.id}\",\"name\":\"ada@example.com\",\"displayName\":\"ada@example.com\"},\"pubKeyCredParams\":[{\"alg\":-8,\"type\":\"public-key\"},{\"alg\":-7,\"type\":\"public-key\"},{\"alg\":-257,\"type\":\"public-key\"}],\"timeout\":60000,\"attestation\":\"none\",\"excludeCredentials\":[],\"authenticatorSelection\":{\"residentKey\":\"preferred\",\"userVerification\":\"preferred\",\"authenticatorAttachment\":\"platform\",\"requireResidentKey\":false},\"extensions\":{\"credProps\":true},\"hints\":[]}}"
+                assert is_error(post("/register/options", "", ""), 401, "SESSION_INVALID", "No token provided")
+                assert groot.testing.get("/api/v1/passkey/list").code() == "SESSION_INVALID"
+
+                // The same answer whatever the email.
+                for body in ["", "{}", r#"{"email":"ada@example.com"}"#, r#"{"email":" Nobody@example.com "}"#] {
+                    let s = post("/login/options", "", body)
+                    let c = s.data<JustChallenge>()?.challenge
+                    assert s.body == "{\"success\":true,\"data\":{\"rpId\":\"localhost\",\"challenge\":\"$c\",\"allowCredentials\":[],\"timeout\":60000,\"userVerification\":\"preferred\"}}"
+                    assert s.header("RateLimit-Limit") is .Some(_)
+                }
+                let bad = post("/login/options", "", r#"{"email":"not-an-email"}"#)
+                assert bad.status == 400 && bad.body.contains(r#""details":{"email":["Invalid email address"]}"#)
+                assert post("/login/options", "", "{").code() == "VALIDATION_ERROR"
+            }
+        }
+    }
+}
+
+test "register, then sign in, with every key the authenticator makes" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        let algorithms: Vec<i64> = [ES256, EDDSA, ES384]
+        for alg in algorithms {
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+                provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+                    let _ = groot.db.migrate([])?
+                    provide { groot.testing.Kit, groot.Kit.Http.App } {
+                        let me = groot.testing.sign_in()?
+                        let a = soft(1, alg)
+                        let made = save(a.create(sign_up_challenge(me)?), me)
+                        assert made.body == r#"{"success":true,"data":{"id":1,"credentialName":"This device","kind":"device","label":"Device-bound passkey","backedUp":false,"canDelete":false,"lastUsedAt":null,"createdAt":"2023-11-14T22:13:20.000Z"}}"#
+                        let p = sql"SELECT id, user_id, credential_id, public_key, counter, device_type, backed_up, transports, credential_name, last_used_at, created_at FROM passkeys".query_one<Stored>()?
+                        assert p.credential_id == a.id_text() && p.transports == r#"["internal","hybrid"]"#
+                        assert p.device_type == .Some("singleDevice") && p.counter == 0 && p.public_key == a.cose()
+
+                        // The next options exclude it.
+                        assert post("/register/options", me, "").body.contains("\"excludeCredentials\":[{\"id\":\"${a.id_text()}\",\"type\":\"public-key\",\"transports\":[\"internal\",\"hybrid\"]}]")
+
+                        std.sys.Clock.Test.advance(std.time.seconds(60))
+                        let response = a.get(sign_in_challenge()?)
+                        let s = enter(response)
+                        let token = s.data<JustToken>()?.token
+                        assert s.body == "{\"success\":true,\"data\":{\"token\":\"$token\",\"user\":{\"id\":1,\"email\":\"ada@example.com\",\"name\":null,\"isAdmin\":true}}}"
+                        let cookie = s.header("Set-Cookie") ?? ""
+                        assert cookie.starts_with("token=$token;") && cookie.contains("HttpOnly")
+                        assert groot.testing.get("/api/v1/auth/me", "Authorization: Bearer $token").status == 200
+                        assert sql"SELECT counter FROM passkeys".scalar<i64>()? == 1
+
+                        // Its challenge is used up.
+                        assert is_error(enter(response), 400, "BAD_REQUEST", NOT_FOUND)
+                        assert groot.testing.get("/api/v1/passkey/list", me).body.contains(r#""lastUsedAt":"2023-11-14T22:14:20.000Z""#)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The RSA test key as a COSE_Key.
+priv fn rsa_cose(alg: i64, exponent: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(4)
+    e.i64(1); e.i64(3); e.i64(3); e.i64(alg); e.i64(-1); e.bytes(from_b64(RSA_N) ?? []); e.i64(-2); e.bytes(exponent)
+    e.finish()
+}
+
+test "an RS256 passkey registers and signs in" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                let id: Vec<u8> = Vec.filled(16, 9)
+                let auth_data = std.crypto.sha256(std.bytes.of_str("localhost")).to_vec()
+                auth_data.push(USER_PRESENT | USER_VERIFIED | HAS_CREDENTIAL)
+                auth_data.push_u32_be(0)
+                auth_data.append_cloned(Vec.filled(16, 0))
+                auth_data.push_u16_be(16)
+                auth_data.push_bytes(id)
+                auth_data.push_bytes(rsa_cose(RS256, [1, 0, 1]))
+                let client = client_json("webauthn.create", sign_up_challenge(me)?, "http://localhost:3000")
+                assert save(soft(9, ES256).created(client, attested("none", EMPTY_MAP, auth_data)), me).status == 200
+
+                groot.kv.set("passkey:challenge:$RSA_CHALLENGE", Purpose { purpose: "authenticate" }, CHALLENGE_TTL_MS)?
+                assert enter(assertion(b64(id), RSA_CLIENT, RSA_AUTH, RSA_SIG)).status == 200
+            }
+        }
+    }
+}
+
+test "RSA signatures of every kind" {
+    let data = std.bytes.of_str("passkey")
+    let cases: Vec<(i64, str)> = [(RS384, SIG_RS384), (RS512, SIG_RS512), (PS256, SIG_PS256), (PS384, SIG_PS384), (PS512, SIG_PS512)]
+    for c in cases {
+        let key = parse_cose(rsa_cose(c.0, [1, 0, 1]))?
+        let sig = from_b64(c.1)?
+        assert verified(c.0, key.key, data, sig)
+        assert !verified(c.0, key.key, std.bytes.of_str("Passkey"), sig)
+        assert !verified(RS256, key.key, data, sig)
+        assert !verified(ES256, key.key, data, sig)
+        assert !verified(c.0, key.key, data, sig[0..255])
+        assert !verified(c.0, key.key, data, [])
+    }
+}
+
+test "packed attestation, by the credential's key or a certificate" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                let a = soft(1, ES256)
+                let named = post("/register/verify", me, "{\"response\":${a.create_packed(sign_up_challenge(me)?, a, "")},\"credentialName\":\"  Work laptop  \"}")
+                assert named.data<Passkey>()?.credential_name == .Some("Work laptop")
+
+                let b = soft(2, ES256)
+                assert is_error(save(b.create_packed(sign_up_challenge(me)?, soft(3, ES256), ""), me), 400, "BAD_REQUEST", "${REG_FAILED}Packed attestation signature could not be verified")
+                assert is_error(save(b.create_packed(sign_up_challenge(me)?, soft(3, EDDSA), ""), me), 400, "BAD_REQUEST", "${REG_FAILED}Attestation statement alg \"-8\" did not match credential public key alg \"-7\"")
+
+                let maker = soft(7, ES256)
+                assert is_error(save(b.create_packed(sign_up_challenge(me)?, soft(3, ES256), CERTIFICATE), me), 400, "BAD_REQUEST", "${REG_FAILED}Packed attestation signature could not be verified")
+                assert is_error(save(b.create_packed(sign_up_challenge(me)?, maker, CERTIFICATE_OTHER_UNIT), me), 400, "BAD_REQUEST", "${REG_FAILED}Batch certificate OU was not \"Authenticator Attestation\"")
+                assert is_error(save(b.create_packed(sign_up_challenge(me)?, maker, CERTIFICATE_CA), me), 400, "BAD_REQUEST", "${REG_FAILED}Batch certificate basic constraints CA was not false")
+                assert save(b.create_packed(sign_up_challenge(me)?, maker, "AAAA"), me).body.contains("Packed attestation certificate: ")
+                assert save(b.create_packed(sign_up_challenge(me)?, maker, CERTIFICATE), me).status == 200
+
+                let c = soft(4, ES256)
+                let client = client_json("webauthn.create", sign_up_challenge(me)?, c.origin)
+                let tpm = c.created(client, attested("tpm", EMPTY_MAP, c.auth_data(0x45)))
+                assert is_error(save(tpm, me), 400, "BAD_REQUEST", "${REG_FAILED}Unsupported Attestation Format: tpm")
+            }
+        }
+    }
+}
+
+test "a certificate for another model of authenticator is refused" {
+    let der = from_b64(CERTIFICATE)?
+    let own: Vec<u8> = []
+    for i: u8 in 0..16 { own.push(i) }
+    let _ = leaf_key(der, own)?
+    let other: Vec<u8> = Vec.filled(16, 1)
+    let r = try leaf_key(der, other)
+    assert r is .Err(Refused { why: "Certificate AAGUID did not match the authenticator's AAGUID" })
+}
+
+test "registrations that are refused" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+            provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+                let _ = groot.db.migrate([])?
+                provide { groot.testing.Kit, groot.Kit.Http.App } {
+                    let me = groot.testing.sign_in()?
+                    let eve = sign_in_eve()?
+                    let a = soft(1, ES256)
+
+                    a.origin = "https://evil.example"
+                    let ch = sign_up_challenge(me)?
+                    assert is_error(save(a.create(ch), me), 400, "BAD_REQUEST", "${REG_FAILED}Unexpected registration response origin \"https://evil.example\", expected \"http://localhost:3000\"")
+                    a.origin = "http://localhost:3000"
+                    // The failed attempt used that challenge up.
+                    assert is_error(save(a.create(ch), me), 400, "BAD_REQUEST", NOT_FOUND)
+
+                    a.rp_id = "evil.example"
+                    assert is_error(save(a.create(sign_up_challenge(me)?), me), 400, "BAD_REQUEST", "${REG_FAILED}Unexpected RP ID hash")
+                    a.rp_id = "localhost"
+                    a.flags = USER_PRESENT
+                    assert is_error(save(a.create(sign_up_challenge(me)?), me), 400, "BAD_REQUEST", "${REG_FAILED}User verification was required, but user could not be verified")
+                    a.flags = USER_VERIFIED
+                    assert is_error(save(a.create(sign_up_challenge(me)?), me), 400, "BAD_REQUEST", "${REG_FAILED}User presence was required, but user was not present")
+                    a.flags = USER_PRESENT | USER_VERIFIED
+
+                    // Someone else's challenge, and one for signing in.
+                    assert is_error(save(a.create(sign_up_challenge(me)?), eve), 400, "BAD_REQUEST", NOT_FOUND)
+                    assert is_error(save(a.create(sign_in_challenge()?), me), 400, "BAD_REQUEST", NOT_FOUND)
+                    // A sign-in response is not a registration.
+                    assert is_error(save(a.get(sign_up_challenge(me)?), me), 400, "BAD_REQUEST", "${REG_FAILED}Unexpected registration response type: webauthn.get")
+
+                    let late = sign_up_challenge(me)?
+                    std.sys.Clock.Test.advance(std.time.seconds(300))
+                    assert is_error(save(a.create(late), me), 400, "BAD_REQUEST", NOT_FOUND)
+
+                    let malformed = "Invalid WebAuthn response: malformed clientDataJSON"
+                    assert is_error(save(r#"{"id":"x","rawId":"x","type":"public-key","response":{"clientDataJSON":"!!!"}}"#, me), 400, "BAD_REQUEST", malformed)
+                    assert is_error(post("/register/verify", me, "{}"), 400, "BAD_REQUEST", malformed)
+                    for junk in ["5", "[]", "{}", "null", "\"x\"", r#"{"response":{"clientDataJSON":7}}"#, r#"{"response":{"clientDataJSON":"bnVsbA"}}"#] {
+                        assert is_error(save(junk, me), 400, "BAD_REQUEST", malformed)
+                    }
+                    assert is_error(save(r#"{"response":{"clientDataJSON":"e30"}}"#, me), 400, "BAD_REQUEST", "Missing challenge in WebAuthn response")
+
+                    // A good attestation object, cut at every length.
+                    let good = attested("none", EMPTY_MAP, a.auth_data(0x45))
+                    for i in 0..good.len() {
+                        let client = client_json("webauthn.create", sign_up_challenge(me)?, a.origin)
+                        assert save(a.created(client, good[0..i]), me).status == 400
+                    }
+
+                    assert save(a.create(sign_up_challenge(me)?), me).status == 200
+                    assert is_error(save(a.create(sign_up_challenge(me)?), me), 409, "CONFLICT", "This passkey is already registered")
+                    assert sql"SELECT COUNT(*) FROM passkeys".scalar<i64>()? == 1
+
+                    let unnamed = post("/register/verify", me, r#"{"response":{},"credentialName":"  "}"#)
+                    assert unnamed.status == 400 && unnamed.body.contains(r#""credentialName":["Too small: expected string to have >=1 characters"]"#)
+                }
+            }
+        }
+    }
+}
+
+test "sign-ins that are refused" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                let a = soft(1, ES256)
+                assert save(a.create(sign_up_challenge(me)?), me).status == 200
+
+                a.origin = "https://evil.example"
+                assert is_error(enter(a.get(sign_in_challenge()?)), 401, "UNAUTHORIZED", "$AUTH_FAILED: Unexpected authentication response origin \"https://evil.example\", expected \"http://localhost:3000\"")
+                a.origin = "http://localhost:3000"
+                a.rp_id = "evil.example"
+                assert is_error(enter(a.get(sign_in_challenge()?)), 401, "UNAUTHORIZED", "$AUTH_FAILED: Unexpected RP ID hash")
+                a.rp_id = "localhost"
+
+                // Another key under this credential's id.
+                let forged = soft(2, ES256)
+                forged.id = a.id.clone()
+                assert is_error(enter(forged.get(sign_in_challenge()?)), 401, "UNAUTHORIZED", AUTH_FAILED)
+
+                // Another challenge under this signature.
+                let old = sign_in_challenge()?
+                let fresh = sign_in_challenge()?
+                let swapped = std.text.replace(a.get(old), b64(std.bytes.of_str(client_json("webauthn.get", old, a.origin))), b64(std.bytes.of_str(client_json("webauthn.get", fresh, a.origin))))
+                assert is_error(enter(swapped), 401, "UNAUTHORIZED", AUTH_FAILED)
+
+                a.flags = USER_PRESENT
+                assert is_error(enter(a.get(sign_in_challenge()?)), 401, "UNAUTHORIZED", "$AUTH_FAILED: User verification required, but user could not be verified")
+                a.flags = USER_VERIFIED
+                assert is_error(enter(a.get(sign_in_challenge()?)), 401, "UNAUTHORIZED", "$AUTH_FAILED: User not present during authentication")
+                a.flags = USER_PRESENT | USER_VERIFIED
+
+                let stranger = soft(5, ES256)
+                assert is_error(enter(stranger.get(sign_in_challenge()?)), 401, "UNAUTHORIZED", "Passkey not found")
+                assert is_error(enter(a.get(sign_up_challenge(me)?)), 400, "BAD_REQUEST", NOT_FOUND)
+                assert is_error(enter(assertion(a.id_text(), b64(std.bytes.of_str(client_json("webauthn.get", sign_in_challenge()?, a.origin))), "", "")), 401, "UNAUTHORIZED", "$AUTH_FAILED: Authenticator data was 0 bytes, expected at least 37 bytes")
+                assert enter("null").status == 400
+                assert sql"SELECT counter FROM passkeys".scalar<i64>()? == 0
+
+                // A copy of the authenticator repeats a counter value.
+                a.counter = 6
+                assert enter(a.get(sign_in_challenge()?)).status == 200
+                a.counter = 6
+                assert is_error(enter(a.get(sign_in_challenge()?)), 401, "UNAUTHORIZED", "$AUTH_FAILED: Response counter value 7 was lower than expected 7")
+            }
+        }
+    }
+}
+
+test "sign-in attempts share the limit of the password form" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
+                for _ in 0..19 { assert enter("null").status == 400 }
+                assert post("/login/options", "", "").status == 200
+                assert enter("null").code() == "RATE_LIMIT_EXCEEDED"
+                assert groot.testing.call(.Post, "/api/v1/auth/login", JSON, "{}").status == 429
+            }
+        }
+    }
+}
+
+test "a synced passkey's counter stays at zero" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                let a = soft(1, ES256)
+                a.step = 0
+                let p = save(a.create(sign_up_challenge(me)?, BACKUP_ELIGIBLE | BACKED_UP), me).data<Passkey>()?
+                assert p.kind == "synced" && p.label == "Synced passkey" && p.backed_up
+                for _ in 0..2 { assert enter(a.get(sign_in_challenge()?)).status == 200 }
+            }
+        }
+    }
+}
+
+priv fn insert(user_id: i64, name: str, transports: str, device_type: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO passkeys (user_id, credential_id, public_key, transports, device_type, credential_name, created_at, updated_at)
+        VALUES ($user_id, ${"cred-$name"}, x'010203', $transports, $device_type, $name, $at, $at)".exec()?
+}
+
+test "list, rename and delete one's own passkeys" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { std.sys.Clock.Test, Roomy, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                let eve = sign_in_eve()?
+                let at = "/api/v1/passkey"
+                assert groot.testing.get("$at/list", me).body == r#"{"success":true,"data":[]}"#
+                insert(1, "YubiKey", r#"["usb","nfc"]"#, "singleDevice", 1000)?
+                insert(1, "Phone", r#"["internal","hybrid"]"#, "multiDevice", 2000)?
+                insert(1, "Laptop", r#"["internal"]"#, "singleDevice", 3000)?
+                insert(2, "Eve's", r#"["internal"]"#, "singleDevice", 4000)?
+                assert groot.testing.get("$at/list", me).body == r#"{"success":true,"data":[{"id":3,"credentialName":"Laptop","kind":"device","label":"Device-bound passkey","backedUp":false,"canDelete":true,"lastUsedAt":null,"createdAt":"1970-01-01T00:00:03.000Z"},{"id":2,"credentialName":"Phone","kind":"synced","label":"Synced passkey","backedUp":false,"canDelete":true,"lastUsedAt":null,"createdAt":"1970-01-01T00:00:02.000Z"},{"id":1,"credentialName":"YubiKey","kind":"security-key","label":"Security key (USB, NFC)","backedUp":false,"canDelete":true,"lastUsedAt":null,"createdAt":"1970-01-01T00:00:01.000Z"}]}"#
+
+                assert is_error(groot.testing.call(.Delete, "$at/4", me), 404, "NOT_FOUND", "Passkey not found")
+                assert is_error(groot.testing.call(.Delete, "$at/abc", me), 400, "BAD_REQUEST", "Invalid id format")
+                assert is_error(groot.testing.call(.Patch, "$at/4", me, r#"{"credentialName":"Mine"}"#), 404, "NOT_FOUND", "Passkey not found")
+                assert is_error(groot.testing.call(.Patch, "$at/0", me, r#"{"credentialName":"x"}"#), 400, "BAD_REQUEST", "Invalid id format")
+                assert groot.testing.call(.Patch, "$at/1", me, r#"{"credentialName":" "}"#).body.contains(r#"{"credentialName":["Passkey name must not be empty"]}"#)
+                assert groot.testing.call(.Patch, "$at/1", me, "{}").body.contains("Invalid input: expected string, received undefined")
+                assert groot.testing.call(.Patch, "$at/1", me, "{\"credentialName\":\"${std.text.repeat("x", 101)}\"}").body.contains("Passkey name must be at most 100 characters")
+                // An emoji is two characters to JavaScript.
+                assert groot.testing.call(.Patch, "$at/1", me, "{\"credentialName\":\"${std.text.repeat("🔑", 51)}\"}").status == 400
+                assert groot.testing.call(.Patch, "$at/1", me, "{\"credentialName\":\"${std.text.repeat("🔑", 50)}\"}").status == 200
+
+                assert groot.testing.call(.Delete, "$at/3", me).status == 204
+                assert groot.testing.call(.Delete, "$at/2", me).status == 204
+                assert is_error(groot.testing.call(.Delete, "$at/1", me), 400, "BAD_REQUEST", "Cannot delete the last passkey. Please add another passkey first.")
+
+                std.sys.Clock.Test.advance(std.time.seconds(5))
+                assert groot.testing.call(.Patch, "$at/1", me, r#"{"credentialName":" Renamed "}"#).body == r#"{"success":true,"data":{"id":1,"credentialName":"Renamed","kind":"security-key","label":"Security key (USB, NFC)","backedUp":false,"canDelete":false,"lastUsedAt":null,"createdAt":"1970-01-01T00:00:01.000Z"}}"#
+                assert sql"SELECT updated_at FROM passkeys WHERE id = 1".scalar<i64>()? == 5000
+                assert groot.testing.get("$at/list", eve).data<Vec<Passkey>>()?.len() == 1
+            }
+        }
+    }
+}
+
+test "labels and default names" {
+    assert describe("singleDevice", ["usb", "nfc"]) == ("security-key", "Security key (USB, NFC)")
+    assert describe("singleDevice", ["ble"]) == ("security-key", "Security key (Bluetooth)")
+    assert describe("multiDevice", ["usb", "internal"]) == ("synced", "Synced passkey")
+    assert describe("singleDevice", ["internal"]) == ("device", "Device-bound passkey")
+    assert describe("", []) == ("device", "Device-bound passkey")
+    assert device_name("platform", ["usb"]) == "This device"
+    assert device_name("cross-platform", ["nfc", "usb"]) == "Security key (USB)"
+    assert device_name("", ["nfc"]) == "Security key (NFC)"
+    assert device_name("", ["ble"]) == "Security key (Bluetooth)"
+    assert device_name("", []) == "Security key"
+}
+
+test "CBOR that authenticators never send is refused" {
+    let nested: Vec<u8> = Vec.filled(40, 0x81)
+    nested.push(0)
+    let bad: Vec<Vec<u8>> = [
+        [],
+        [0x19, 0x03],                                           // a cut number
+        [0x44, 1, 2, 3],                                        // fewer bytes than promised
+        [0x9b, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],             // a huge array
+        [0x5f],                                                 // indefinite length
+        [0xa2, 1, 2],                                           // a map without its second pair
+        [0xa2, 1, 2, 1, 3],                                     // a key twice
+        [0, 1],                                                 // a second item
+        nested,
+    ]
+    for b in bad { let r = try cbor_whole(b); assert r is .Err(_) }
+}
+
+test "keys that are refused" {
+    let good = soft(1, ES256).cose()
+    let _ = parse_cose(good)?
+    // y is no longer on the curve.
+    let off_curve = good.clone()
+    let last = off_curve.len() - 1
+    off_curve[last] = off_curve[last] ^ 1
+    assert (try parse_cose(off_curve)) is .Err(_)
+    // P-256 coordinates under ES384 and under ES512, which has no implementation in Blood.
+    for alg in [0x22u8, 0x23] {
+        let wrong: Vec<u8> = good[0..4].to_vec()
+        wrong.push(0x38)
+        wrong.push(alg)
+        wrong.push_bytes(good[5..good.len()])
+        assert (try parse_cose(wrong)) is .Err(_)
+    }
+    // An RSA exponent of 3, and one of none.
+    assert (try parse_cose(rsa_cose(RS256, [3]))) is .Err(_)
+    assert (try parse_cose(rsa_cose(RS256, []))) is .Err(_)
+}
+
+test "damaged authenticator data never traps" (seed: u64, mut t: std.Tape) {
+    let a = soft(1, ES256)
+    let good = attested("none", EMPTY_MAP, a.auth_data(0xc5))
+    for _ in 0..200 {
+        let b = good.clone()
+        for _ in 0..1 + t.pick(3) {
+            let i = t.pick(b.len())
+            b[i] = t.pick(256).to_u8()
+        }
+        let cut = b[0..t.pick(b.len() + 1)].to_vec()
+        for raw in [b.clone(), cut] {
+            let client = client_json("webauthn.create", "c", a.origin)
+            let r = try verify_registration(Site { name: "x", id: a.rp_id.clone(), origin: a.origin.clone() }, parse_credential(a.created(client, raw))?, "c")
+            if r is .Ok(made) { assert !made.id.is_empty() }
+        }
+        let _ = try parse_auth_data(b)
+        let _ = try leaf_key(b, [])
+    }
+}

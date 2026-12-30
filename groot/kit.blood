@@ -1,0 +1,90 @@
+/// Every route the kit brings, in one table an app mounts at `/`.
+namespace groot
+
+@derive(http.Api)
+pub service Kit {
+    @http.mount(path: "/api/v1/auth")
+    fn auth(mut r: http.At<groot.auth.Api.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/passkey/login")
+    fn passkey_sign_in(mut r: http.At<groot.passkey.SignIn.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/passkey")
+    fn passkey(mut r: http.At<groot.passkey.Api.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/jobs")
+    fn jobs(mut r: http.At<groot.jobs.Api.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/settings")
+    fn settings(mut r: http.At<groot.settings.Api.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/storage")
+    fn storage(mut r: http.At<groot.storage.Api.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/")
+    fn mcp_public(mut r: http.At<groot.mcp.Public.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/api/v1/mcp")
+    fn mcp(mut r: http.At<groot.mcp.Api.Http.Routes>) -> http.Response
+}
+
+pub layer Kit.Live: Kit needs {
+    sql.Db, crypto.Crypto, groot.Conf, groot.ratelimit.Limiter, std.sys.Random, std.sys.Clock, std.Log,
+    groot.jobs.Handlers, groot.jobs.Wake, groot.storage.Store, std.sys.Fs,
+    groot.Streams, groot.mcp.Tools, groot.mcp.Documents,
+} {
+    fn auth(mut r: http.At<groot.auth.Api.Http.Routes>) -> http.Response {
+        let limits = Conf.config().rate_limits
+        let path = groot.api.path_of(r.req)
+        let is_post = r.req.method() is .Post
+        let head = groot.ratelimit.Guard.pass()
+        if is_post && (path.ends_with("/login") || path.ends_with("/setup")) {
+            head = groot.ratelimit.guard("auth", limits.auth, "Too many attempts", "RATE_LIMIT_EXCEEDED", r.req) catch { http.Answered { answer } => return answer }
+        } else if path.ends_with("/users") {
+            head = groot.ratelimit.guard("admin", limits.admin, "Too many attempts", "RATE_LIMIT_EXCEEDED", r.req) catch { http.Answered { answer } => return answer }
+        }
+        head.stamp(provide { groot.auth.Api.Live } { groot.auth.Api.Http.handle(mut r) })
+    }
+
+    fn passkey_sign_in(mut r: http.At<groot.passkey.SignIn.Http.Routes>) -> http.Response {
+        let head = groot.ratelimit.guard("auth", Conf.config().rate_limits.auth, "Too many attempts", "RATE_LIMIT_EXCEEDED", r.req) catch { http.Answered { answer } => return answer }
+        head.stamp(provide { groot.passkey.SignIn.Live } { groot.passkey.SignIn.Http.handle(mut r) })
+    }
+
+    fn passkey(mut r: http.At<groot.passkey.Api.Http.Routes>) -> http.Response {
+        let user = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        provide { groot.auth.Caller.Is(move user), groot.passkey.Api.Live } { groot.passkey.Api.Http.handle(mut r) }
+    }
+
+    fn jobs(mut r: http.At<groot.jobs.Api.Http.Routes>) -> http.Response {
+        let user = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        provide { groot.auth.Caller.Is(move user) } {
+            groot.auth.require_admin() catch { http.Answered { answer } => return answer }
+            provide { groot.jobs.Api.Live } { groot.jobs.Api.Http.handle(mut r) }
+        }
+    }
+
+    fn settings(mut r: http.At<groot.settings.Api.Http.Routes>) -> http.Response {
+        let _ = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        provide { groot.settings.Api.Live } { groot.settings.Api.Http.handle(mut r) }
+    }
+
+    fn storage(mut r: http.At<groot.storage.Api.Http.Routes>) -> http.Response {
+        let _ = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        let limits = Conf.config().rate_limits
+        let head = groot.ratelimit.guard("storage", limits.storage, "Too many storage operations from this IP, please try again later.", "RATE_LIMIT_EXCEEDED", r.req) catch { http.Answered { answer } => return answer }
+        if groot.api.path_of(r.req).ends_with("/files/upload") {
+            head = groot.ratelimit.guard("upload", limits.upload, "Too many file uploads from this IP, please try again later.", "UPLOAD_RATE_LIMIT_EXCEEDED", r.req) catch { http.Answered { answer } => return answer }
+        }
+        head.stamp(provide { groot.storage.Api.Live } { groot.storage.Api.Http.handle(mut r) })
+    }
+
+    fn mcp_public(mut r: http.At<groot.mcp.Public.Http.Routes>) -> http.Response {
+        provide { groot.mcp.Public.Live } { groot.mcp.Public.Http.handle(mut r) }
+    }
+
+    fn mcp(mut r: http.At<groot.mcp.Api.Http.Routes>) -> http.Response {
+        let user = groot.auth.require(r.req) catch { http.Answered { answer } => return answer }
+        provide { groot.auth.Caller.Is(move user), groot.mcp.Api.Live } { groot.mcp.Api.Http.handle(mut r) }
+    }
+}

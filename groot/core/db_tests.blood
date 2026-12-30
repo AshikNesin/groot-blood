@@ -1,0 +1,13 @@
+namespace groot.db
+
+test "each list runs once and keeps its own numbers" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, std.Log.Null } {
+        let app: Vec<Migration> = [migration(1, "001-things", "CREATE TABLE things(id INTEGER PRIMARY KEY)")]
+        assert migrate(app)?.contains("001-things")
+        assert migrate(app)?.is_empty()
+        app.push(migration(2, "002-bad", "CREATE TABLE more(id INTEGER); NOT SQL"))
+        let r = try migrate(app)
+        assert r is .Err(_)
+        assert sql"SELECT count(*) FROM sqlite_master WHERE name = 'more'".scalar<i64>()? == 0
+    }
+}

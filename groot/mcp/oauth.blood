@@ -1,0 +1,348 @@
+/// The OAuth 2.1 server that signs MCP clients in: the authorization code flow with PKCE,
+/// tokens bound to this endpoint (RFC 8707), refresh tokens that change on every use, and
+/// revocation (RFC 7009).
+///
+/// A request waiting for its user, and a code waiting for its client, live in `kv` with an
+/// expiry. Both are taken out when used, so each works once.
+namespace groot.mcp
+
+/// The UI's page where a user approves a client.
+priv const CONSENT_PAGE: str = "/connect"
+priv const REQUEST_TTL_MS: i64 = 600_000
+priv const CODE_TTL_MS: i64 = 300_000
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Pending {
+    client_id: str,
+    client_name: str,
+    client_uri: Option<str>,
+    logo_uri: Option<str>,
+    kind: Kind,
+    redirect_uri: str,
+    redirect_is_loopback: bool,
+    scope: str,
+    state: Option<str>,
+    code_challenge: str,
+    resource: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Code { client_id: str, client_name: str, redirect_uri: str, scope: str, code_challenge: str, resource: str, user_id: i64 }
+
+/// PKCE's S256: the challenge a verifier belongs to.
+priv fn challenge_of(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad) }
+
+/// The names in a scope parameter, each once. None is the default scope.
+priv fn scopes_of(scope: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in std.text.split(scope, " ") { if !s.is_empty() && !out.contains(s) { out.push(s.clone()) } }
+    if out.is_empty() { [SCOPE.clone()] } else { out }
+}
+
+/// `base` with `fields` set in its query, by name.
+priv fn with_query(base: str, fields: Vec<(str, str)>) -> str {
+    let url = std.url.parse(base) catch { _ => return base.clone() }
+    let all: Vec<(str, str)> = []
+    let given = url.query ?? ""
+    let at: u64 = 0
+    loop {
+        let start = at
+        let p = std.url.next_param(given, mut at) catch { std.Malformed => { if at <= start { break }; continue }, NotFound {} => break }
+        if !(fields.any { f => f.0 == p.key }) { all.push((p.key, p.value)) }
+    }
+    for f in fields { all.push(f.clone()) }
+    all.sort_by { a, b => std.Ord.cmp(a.0, b.0) }
+    let end = std.text.find(url.text, "?") ?? std.text.find(url.text, "#") ?? url.text.len()
+    "${url.text[0..end]}?${query_of(all)}"
+}
+
+priv fn query_of(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for f in fields {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, f.0)
+        out.push("=")
+        std.url.encode_form(mut out, f.1)
+    }
+    out
+}
+
+/// Where a client hears the outcome. `iss` tells it which server answered (RFC 9207).
+priv fn back_to_client(redirect_uri: str, state: Option<str>, fields: Vec<(str, str)>) -> str needs { groot.Conf } {
+    let all = fields.clone()
+    if state is .Some(s) { all.push(("state", s.clone())) }
+    all.push(("iss", issuer()))
+    with_query(redirect_uri, all)
+}
+
+/// The consent page, showing why it can't ask.
+priv fn error_page(code: str, description: str) -> str {
+    "$CONSENT_PAGE?${query_of([("error", code.clone()), ("error_description", description.clone())])}"
+}
+
+/// `GET /oauth/authorize`: checks a client's request and keeps it for the consent page.
+/// Returns where the browser goes. Until the client and its redirect address are known to be
+/// right, a problem is shown on our own page and never sent to that address.
+priv fn start_authorization(q: Form) -> str needs {
+    sql.Db, Documents, groot.Conf, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let client_id = q.of("client_id")
+    if client_id.is_empty() { return error_page("invalid_request", "client_id is required") }
+    let client = find_client(client_id) catch {
+        OAuthError { code, description, .. } => return error_page(code, description),
+        http.Answered { answer } => fail http.Answered { answer },
+    }
+    let redirect_uri = q.of("redirect_uri")
+    if redirect_uri.is_empty() && client.redirect_uris.len() == 1 { redirect_uri = client.redirect_uris[0].clone() }
+    if redirect_uri.is_empty() { return error_page("invalid_request", "redirect_uri is required") }
+    if !redirect_matches(client.redirect_uris, redirect_uri) {
+        return error_page("invalid_request", "redirect_uri is not registered for this client")
+    }
+    let state = q.get("state")
+    let asked = check_request(q) catch { OAuthError { code, description, .. } =>
+        return back_to_client(redirect_uri, state, [("error", code), ("error_description", description)])
+    }
+    let id = groot.auth.random_token(16)?
+    let pending = Pending {
+        client_id: client.id.clone(), client_name: client.name.clone(), client_uri: client.client_uri.clone(), logo_uri: client.logo_uri.clone(),
+        kind: client.kind, redirect_uri, state, scope: std.text.join(asked, " "), code_challenge: q.of("code_challenge"), resource: resource_url(),
+        redirect_is_loopback: client.redirect_uris.all { u => is_loopback((std.url.parse(u) catch { _ => return false }).host) },
+    }
+    groot.kv.set("mcp:request:$id", pending, REQUEST_TTL_MS) catch { e => fail groot.api.db(e) }
+    "$CONSENT_PAGE?${query_of([("request", id)])}"
+}
+
+/// The checks whose failure the client is told about. Returns the scopes it asks for.
+priv fn check_request(q: Form) -> Vec<str> needs { groot.Conf } fails { OAuthError } {
+    if q.of("response_type") != "code" { fail oauth_error("unsupported_response_type", "Only response_type=code is supported") }
+    if q.of("code_challenge").is_empty() { fail oauth_error("invalid_request", "code_challenge is required (PKCE)") }
+    if q.of("code_challenge_method") != "S256" { fail oauth_error("invalid_request", "code_challenge_method must be S256") }
+    let scopes = scopes_of(q.of("scope"))
+    for s in scopes { if s != SCOPE { fail oauth_error("invalid_scope", "Unknown scope: $s") } }
+    if q.get("resource") is .Some(r) {
+        if !same_resource(r, resource_url()) { fail oauth_error("invalid_target", "This server issues tokens only for ${resource_url()}") }
+    }
+    scopes
+}
+
+/// A waiting request as the consent page shows it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AuthorizationRequest {
+    pub id: str,
+    pub client: AskingClient,
+    pub redirect_uri: str,
+    pub redirect_host: str,
+    pub redirect_is_loopback: bool,
+    pub scopes: Vec<ScopeText>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AskingClient {
+    pub id: str,
+    pub name: str,
+    pub uri: Option<str>,
+    pub logo_uri: Option<str>,
+    /// `metadata-document`: its publisher controls `host`. `registered`: its name is its own claim.
+    pub kind: str,
+    pub host: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ScopeText { pub name: str, pub description: str }
+
+priv fn no_request() -> http.Answered {
+    groot.api.refuse(404, "AUTHORIZATION_REQUEST_NOT_FOUND",
+        "This authorization request has expired or was already answered. Start connecting again from your MCP client.")
+}
+
+/// `host:port` of an address, or the scheme of an app's own one.
+priv fn place(uri: str) -> str {
+    let url = std.url.parse(uri) catch { _ => return "" }
+    if url.host.is_empty() { return url.scheme.clone() }
+    match url.port { .Some(p) => "${url.host}:$p", .None => url.host.clone() }
+}
+
+pub fn authorization_request(id: str) -> AuthorizationRequest needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    let found = groot.kv.get<Pending>("mcp:request:$id") catch { e => fail groot.api.db(e) }
+    let p = found ?? fail no_request()
+    let documented = p.kind == .MetadataDocument
+    AuthorizationRequest {
+        id: id.clone(),
+        client: AskingClient {
+            id: p.client_id.clone(), name: p.client_name, uri: p.client_uri, logo_uri: p.logo_uri,
+            kind: if documented { "metadata-document" } else { "registered" }, host: if documented { .Some(place(p.client_id)) } else { .None },
+        },
+        redirect_host: place(p.redirect_uri), redirect_uri: p.redirect_uri, redirect_is_loopback: p.redirect_is_loopback,
+        scopes: scopes_of(p.scope).map { s =>
+            ScopeText { name: s.clone(), description: if s == SCOPE { "Use this app's MCP tools, resources and prompts as you" } else { s.clone() } }
+        },
+    }
+}
+
+/// The user's answer to a waiting request, which ends it. Returns where the browser goes: back
+/// to the client, with a code if `approve`.
+pub fn decide(id: str, user_id: i64, approve: bool) -> str needs {
+    sql.Db, groot.Conf, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let found = groot.kv.take<Pending>("mcp:request:$id") catch { e => fail groot.api.db(e) }
+    let p = found ?? fail no_request()
+    if !approve {
+        return back_to_client(p.redirect_uri, p.state, [("error", "access_denied"), ("error_description", "The user denied the request")])
+    }
+    let code = new_secret(AUTHORIZATION_CODE)?
+    let kept = Code {
+        client_id: p.client_id, client_name: p.client_name, redirect_uri: p.redirect_uri.clone(), scope: p.scope,
+        code_challenge: p.code_challenge, resource: p.resource, user_id,
+    }
+    groot.kv.set("mcp:code:${groot.auth.digest(code)}", kept, CODE_TTL_MS) catch { e => fail groot.api.db(e) }
+    back_to_client(p.redirect_uri, p.state, [("code", code)])
+}
+
+// The token endpoint.
+
+@derive(std.Json)
+priv struct Tokens { access_token: str, token_type: str, expires_in: i64, refresh_token: str, scope: str }
+
+/// `POST /oauth/token`.
+priv fn exchange_token(form: Form, authorization: str) -> Tokens needs {
+    sql.Db, groot.Conf, std.sys.Random, std.sys.Clock, std.Log,
+} fails { OAuthError, http.Answered } {
+    let grant = form.of("grant_type")
+    if grant.is_empty() { fail oauth_error("unsupported_grant_type", "grant_type is required") }
+    if grant != "authorization_code" && grant != "refresh_token" { fail oauth_error("unsupported_grant_type", "grant_type $grant is not supported") }
+    let client_id = authenticate_client(form, authorization)?
+    if grant == "authorization_code" { exchange_code(form, client_id)? } else { refresh(form, client_id)? }
+}
+
+priv fn new_tokens(scope: str) -> Tokens needs { groot.Conf, std.sys.Random, std.Log } fails { http.Answered } {
+    Tokens {
+        access_token: new_secret(ACCESS_TOKEN)?, token_type: "Bearer", expires_in: groot.Conf.config().mcp.access_token_ttl_ms / 1000,
+        refresh_token: new_secret(REFRESH_TOKEN)?, scope: scope.clone(),
+    }
+}
+
+priv fn exchange_code(form: Form, client_id: str) -> Tokens needs {
+    sql.Db, groot.Conf, std.sys.Random, std.sys.Clock, std.Log,
+} fails { OAuthError, http.Answered } {
+    let given = form.of("code")
+    if given.is_empty() { fail oauth_error("invalid_request", "code is required") }
+    let verifier = form.of("code_verifier")
+    if verifier.is_empty() { fail oauth_error("invalid_request", "code_verifier is required") }
+    let found = groot.kv.take<Code>("mcp:code:${groot.auth.digest(given)}") catch { e => fail groot.api.db(e) }
+    let code = found ?? fail oauth_error("invalid_grant", "The authorization code is invalid or expired")
+    if code.client_id != client_id { fail oauth_error("invalid_grant", "The authorization code is invalid or expired") }
+    if (form.get("redirect_uri") ?? code.redirect_uri.clone()) != code.redirect_uri {
+        fail oauth_error("invalid_grant", "redirect_uri does not match the authorization request")
+    }
+    if challenge_of(verifier) != code.code_challenge { fail oauth_error("invalid_grant", "code_verifier does not match the code_challenge") }
+    if !same_resource(form.get("resource") ?? code.resource.clone(), code.resource) {
+        fail oauth_error("invalid_target", "resource does not match the authorization request")
+    }
+    let t = new_tokens(code.scope)?
+    let now = groot.time.now_ms()
+    let ttl = groot.Conf.config().mcp
+    let _ = sql"INSERT INTO oauth_grants (user_id, client_id, client_name, scope, resource, access_token_hash,
+            access_token_expires_at, refresh_token_hash, refresh_token_expires_at, created_at, updated_at)
+        VALUES (${code.user_id}, ${code.client_id}, ${code.client_name}, ${code.scope}, ${code.resource}, ${groot.auth.digest(t.access_token)},
+            ${now + ttl.access_token_ttl_ms}, ${groot.auth.digest(t.refresh_token)}, ${now + ttl.refresh_token_ttl_ms}, $now, $now)"
+        .exec() catch { e => fail groot.api.db(e) }
+    t
+}
+
+@derive(sql.Row)
+priv struct GrantRow { id: i64, client_id: str, scope: str, resource: str }
+
+priv fn refresh(form: Form, client_id: str) -> Tokens needs {
+    sql.Db, groot.Conf, std.sys.Random, std.sys.Clock, std.Log,
+} fails { OAuthError, http.Answered } {
+    let given = form.of("refresh_token")
+    if given.is_empty() { fail oauth_error("invalid_request", "refresh_token is required") }
+    let presented = groot.auth.digest(given)
+    let now = groot.time.now_ms()
+    let row = sql"SELECT id, client_id, scope, resource FROM oauth_grants
+        WHERE refresh_token_hash = $presented AND client_id = $client_id AND refresh_token_expires_at > $now"
+        .query_opt<GrantRow>() catch { e => fail groot.api.db(e) }
+    let grant = row ?? fail oauth_error("invalid_grant", "The refresh token is invalid or expired")
+    if !same_resource(form.get("resource") ?? grant.resource.clone(), grant.resource) { fail oauth_error("invalid_target", "resource does not match the grant") }
+    let granted = scopes_of(grant.scope)
+    let scopes = if form.of("scope").is_empty() { granted.clone() } else { scopes_of(form.of("scope")) }
+    if !(scopes.all { s => granted.contains(s) }) { fail oauth_error("invalid_scope", "A refresh cannot widen the granted scope") }
+    let t = new_tokens(std.text.join(scopes, " "))?
+    let ttl = groot.Conf.config().mcp
+    // Of two refreshes racing with one token, only the first still finds its hash in place.
+    let n = sql"UPDATE oauth_grants SET access_token_hash = ${groot.auth.digest(t.access_token)}, access_token_expires_at = ${now + ttl.access_token_ttl_ms},
+            refresh_token_hash = ${groot.auth.digest(t.refresh_token)}, refresh_token_expires_at = ${now + ttl.refresh_token_ttl_ms},
+            scope = ${t.scope}, updated_at = $now
+        WHERE id = ${grant.id} AND refresh_token_hash = $presented".exec() catch { e => fail groot.api.db(e) }
+    if n == 0 { fail oauth_error("invalid_grant", "The refresh token is invalid or expired") }
+    t
+}
+
+/// `POST /oauth/revoke`: ends the grant one of the client's tokens belongs to. An unknown token
+/// is fine.
+priv fn revoke(form: Form, authorization: str) needs { sql.Db, std.Log } fails { OAuthError, http.Answered } {
+    let client_id = authenticate_client(form, authorization)?
+    let token = form.of("token")
+    if token.is_empty() { fail oauth_error("invalid_request", "token is required") }
+    let hash = groot.auth.digest(token)
+    let _ = sql"DELETE FROM oauth_grants WHERE client_id = $client_id AND (access_token_hash = $hash OR refresh_token_hash = $hash)"
+        .exec() catch { e => fail groot.api.db(e) }
+}
+
+@derive(sql.Row)
+priv struct AccessRow { id: i64, user_id: i64, client_id: str, scope: str, resource: str }
+
+/// The grant an access token belongs to and who it signs in. `None` when it is unknown or expired.
+priv fn token_caller(token: str) -> Option<(Caller, str)> needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    if !token.starts_with(ACCESS_TOKEN) { return .None }
+    let now = groot.time.now_ms()
+    let row = sql"SELECT id, user_id, client_id, scope, resource FROM oauth_grants
+        WHERE access_token_hash = ${groot.auth.digest(token)} AND access_token_expires_at > $now"
+        .query_opt<AccessRow>() catch { e => fail groot.api.db(e) }
+    let .Some(g) = row else { return .None }
+    let .Some(user) = groot.auth.user_by_id(g.user_id)? else { return .None }
+    let _ = sql"UPDATE oauth_grants SET last_used_at = $now
+        WHERE id = ${g.id} AND (last_used_at IS NULL OR last_used_at < ${now - TOUCH_MS})".exec() catch { e => fail groot.api.db(e) }
+    .Some((Caller { user, via: .Oauth, scopes: scopes_of(g.scope), client_id: g.client_id }, g.resource))
+}
+
+// Connected apps.
+
+/// An app the user connected through OAuth.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Connection {
+    pub id: i64,
+    pub client_id: str,
+    pub client_name: str,
+    pub scopes: Vec<str>,
+    pub last_used_at: Option<groot.time.Time>,
+    pub created_at: groot.time.Time,
+}
+
+@derive(sql.Row)
+priv struct ConnectionRow {
+    id: i64, client_id: str, client_name: str, scope: str, last_used_at: Option<groot.time.Time>, created_at: groot.time.Time,
+}
+
+/// `user_id`'s connected apps, newest first.
+pub fn list_connections(user_id: i64) -> Vec<Connection> needs { sql.Db, std.Log } fails { http.Answered } {
+    let rows = sql"SELECT id, client_id, client_name, scope, last_used_at, created_at FROM oauth_grants
+        WHERE user_id = $user_id ORDER BY created_at DESC, id DESC".query_as<ConnectionRow>() catch { e => fail groot.api.db(e) }
+    rows.map { r =>
+        Connection {
+            id: r.id, client_id: r.client_id.clone(), client_name: r.client_name.clone(), scopes: scopes_of(r.scope),
+            last_used_at: r.last_used_at, created_at: r.created_at,
+        }
+    }
+}
+
+/// Disconnects an app. Its tokens stop working at once.
+pub fn delete_connection(user_id: i64, id: i64) needs { sql.Db, std.Log } fails { http.Answered } {
+    let n = sql"DELETE FROM oauth_grants WHERE id = $id AND user_id = $user_id".exec() catch { e => fail groot.api.db(e) }
+    if n == 0 { fail groot.api.not_found("Connection not found") }
+}

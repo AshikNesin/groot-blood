@@ -1,0 +1,277 @@
+/// The environment and the settings derived from it.
+///
+/// - [[groot.config.Env]] holds secrets and runtime facts, read from environment variables with
+///   groot's names (`ORIGIN`, `PORT`, `ADMIN_AUTH_KEY`, ..). A `.env` file fills in what the
+///   environment doesn't set.
+/// - [[groot.config.Config]] holds application settings, in code, with defaults derived from
+///   `Env`. An app changes what it wants in `app/src/config.blood`.
+///
+/// Code reads both through the [[groot.Conf]] service.
+namespace groot.config
+
+/// Development only. [[Env.parse]] refuses it in production.
+pub const DEV_ADMIN_AUTH_KEY: str = "dev-only-admin-key"
+
+/// The proxies trusted by default: loopback and private ranges.
+priv const PRIVATE_NETWORKS: str = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,169.254.0.0/16,fe80::/10"
+
+/// Every problem found in the environment, one per line.
+@derive(Eq, Show)
+pub struct Invalid { pub message: str }
+
+/// The validated environment.
+pub struct Env {
+    /// `APP_ENV`: development, test or production.
+    pub mode: str = "development",
+    /// `DATABASE_URL`: a file path (a `file:` prefix is removed).
+    pub database_path: str = "data/dev.db",
+    /// `UPLOADS_DIR`.
+    pub uploads_dir: str = "local/uploads",
+    /// `WEB_DIST`: the built UI.
+    pub web_dist: str = "web/dist",
+    pub port: u16 = 3000,
+    /// `HOST`: `0.0.0.0` (every interface) or `127.0.0.1`.
+    pub host: str = "0.0.0.0",
+    /// `ADMIN_AUTH_KEY`: the `X-Admin-Auth-Key` header for `/auth/users`.
+    pub admin_auth_key: str = DEV_ADMIN_AUTH_KEY,
+    /// `RP_NAME`: the name a passkey prompt shows.
+    pub rp_name: str = "Groot",
+    /// `RP_ID`: the passkey domain (default: `ORIGIN`'s host).
+    pub rp_id: str = "localhost",
+    /// `ORIGIN`: the public URL, without a trailing slash.
+    pub origin: str = "http://localhost:3000",
+    /// `CORS_ALLOWED_ORIGINS`.
+    pub cors_origins: Vec<str> = [],
+    /// `TRUSTED_PROXIES` (`none` trusts nobody).
+    pub trusted_proxies: Vec<groot.net.Cidr> = [],
+    /// `LOG_LEVEL`: trace, debug, info, warn, error or silent. Empty: chosen by mode.
+    pub log_level: str = "",
+    /// `DEFAULT_MODEL`: `provider/model` for `groot.ai`.
+    pub default_model: str = "",
+    pub vars: Vec<(str, str)> = [],
+}
+
+pub fn Env.is_production(e: Env) -> bool { e.mode == "production" }
+pub fn Env.is_test(e: Env) -> bool { e.mode == "test" }
+
+/// Any other variable, trimmed (`""` when unset): API keys, S3 and OTLP settings.
+pub fn Env.var(e: Env, name: str) -> str {
+    for v in e.vars { if v.0 == name { return std.text.trim(v.1) } }
+    ""
+}
+
+/// Validates `vars` and fails with every problem at once.
+pub fn Env.parse(vars: Vec<(str, str)>) -> Env fails { Invalid } {
+    let e = Env { vars: vars.clone() }
+    let problems = ""
+    let mode = e.var("APP_ENV")
+    if mode.is_empty() { mode = e.var("NODE_ENV") }
+    if !mode.is_empty() { e.mode = mode.clone() }
+    if e.mode != "development" && e.mode != "test" && e.mode != "production" {
+        bad(mut problems, "APP_ENV", "must be development, test or production")
+    }
+    let production = e.is_production()
+
+    let port = e.var("PORT")
+    if !port.is_empty() {
+        let n = std.text.parse_u64(port) ?? 0
+        if n == 0 || n > 65535 { bad(mut problems, "PORT", "must be a port number") } else { e.port = n.to_u16() }
+    }
+    let host = e.var("HOST")
+    if !host.is_empty() {
+        if http.parse_ip(host) is .Some(.V4 { .. }) { e.host = move host } else { bad(mut problems, "HOST", "must be an IPv4 address") }
+    }
+
+    let origin = e.var("ORIGIN")
+    if origin.is_empty() { origin = "http://localhost:${e.port}" }
+    if origin.ends_with("/") { origin = origin[0..origin.len() - 1].clone() }
+    let origin_host = host_of(origin)
+    if origin_host.is_empty() || !(origin.starts_with("http://") || origin.starts_with("https://")) {
+        bad(mut problems, "ORIGIN", "must be an http(s) URL")
+    }
+    e.origin = move origin
+
+    let db = e.var("DATABASE_URL")
+    if db.is_empty() { db = if production { "/data/prod.db" } else { "data/dev.db" } }
+    e.database_path = std.text.strip_prefix(db, "file:") ?? db.clone()
+    let uploads = e.var("UPLOADS_DIR")
+    e.uploads_dir = if !uploads.is_empty() { move uploads } else if production { "${parent(e.database_path)}/uploads" } else { "local/uploads" }
+    let dist = e.var("WEB_DIST")
+    if !dist.is_empty() { e.web_dist = move dist }
+
+    let key = e.var("ADMIN_AUTH_KEY")
+    if !key.is_empty() { e.admin_auth_key = move key } else if production {
+        bad(mut problems, "ADMIN_AUTH_KEY", "required in production (openssl rand -base64 48)")
+    }
+    if production && e.admin_auth_key == DEV_ADMIN_AUTH_KEY && !e.var("ADMIN_AUTH_KEY").is_empty() {
+        bad(mut problems, "ADMIN_AUTH_KEY", "the development default is refused in production")
+    }
+
+    let rp_name = e.var("RP_NAME")
+    if !rp_name.is_empty() { e.rp_name = move rp_name }
+    let rp_id = e.var("RP_ID")
+    e.rp_id = if rp_id.is_empty() { move origin_host } else { move rp_id }
+    e.cors_origins = list(e.var("CORS_ALLOWED_ORIGINS")).map { o => std.text.strip_suffix(o, "/") ?? o.clone() }
+
+    let proxies = e.var("TRUSTED_PROXIES")
+    if proxies.is_empty() { proxies = PRIVATE_NETWORKS }
+    if !std.text.eq_ignore_ascii_case(proxies, "none") {
+        for p in list(proxies) {
+            match groot.net.Cidr.parse(p) {
+                .Some(c) => e.trusted_proxies.push(c),
+                .None => bad(mut problems, "TRUSTED_PROXIES", "\"$p\" is not an IP address or CIDR range"),
+            }
+        }
+    }
+
+    e.log_level = std.text.ascii_lower_str(e.var("LOG_LEVEL"))
+    let levels: Vec<str> = ["", "trace", "debug", "info", "warn", "error", "fatal", "silent"]
+    if !levels.contains(e.log_level) {
+        bad(mut problems, "LOG_LEVEL", "must be trace, debug, info, warn, error, fatal or silent")
+    }
+    e.default_model = e.var("DEFAULT_MODEL")
+    if !problems.is_empty() { fail Invalid { message: "invalid environment variables:$problems" } }
+    e
+}
+
+priv fn bad(mut problems: str, name: str, message: str) { problems.push("\n  $name: $message") }
+
+/// The comma-separated items of `text`, trimmed, without the empty ones.
+pub fn list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in std.text.split(text, ",") {
+        let t = std.text.trim(item)
+        if !t.is_empty() { out.push(move t) }
+    }
+    out
+}
+
+/// The host of `url`, without its port.
+pub fn host_of(url: str) -> str {
+    let start = std.text.find(url, "://") catch { _ => return "" }
+    let rest = url[start + 3..url.len()].clone()
+    let slash = std.text.find(rest, "/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    if authority.starts_with("[") {
+        let close = std.text.find(authority, "]") ?? return ""
+        return authority[1..close].clone()
+    }
+    let colon = std.text.find(authority, ":") ?? authority.len()
+    authority[0..colon].clone()
+}
+
+priv fn parent(path: str) -> str {
+    let slash = std.text.rfind(path, "/") catch { _ => return "." }
+    if slash == 0 { "/" } else { path[0..slash].clone() }
+}
+
+/// Reads `.env` (when there is one), then the process environment, which wins.
+pub fn Env.load() -> Env needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+    let vars: Vec<(str, str)> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let k = std.bytes.to_str(entry.key.view_of()) catch { _ => continue }
+        let v = std.bytes.to_str(entry.value.view_of()) catch { _ => continue }
+        vars.push((k, v))
+    }
+    if std.sys.Fs.exists(".env") ?? false {
+        let text = std.sys.Fs.read_text(".env") catch { _ => fail Invalid { message: ".env: can't be read" } }
+        let lines = config.dotenv.parse(text, ".env") catch { e => fail Invalid { message: ".env: $e" } }
+        for line in lines { vars.push((line.key.clone(), line.value.clone())) }
+    }
+    Env.parse(vars)?
+}
+
+/// At most `max` requests per `window_ms` for each client address.
+@derive(Copy)
+pub struct RateLimit { pub window_ms: i64, pub max: u64 }
+
+pub struct Jobs {
+    pub enabled: bool = true,
+    pub poll_ms: i64 = 5_000,
+    /// How many jobs run at the same time.
+    pub batch_size: u64 = 10,
+    pub retry_limit: i64 = 3,
+    pub retry_delay_ms: i64 = 60_000,
+    pub active_timeout_ms: i64 = 300_000,
+    pub keep_completed_days: i64 = 7,
+}
+
+pub struct RateLimits {
+    pub auth: RateLimit = RateLimit { window_ms: 900_000, max: 20 },
+    pub admin: RateLimit = RateLimit { window_ms: 900_000, max: 20 },
+    pub storage: RateLimit = RateLimit { window_ms: 900_000, max: 100 },
+    pub upload: RateLimit = RateLimit { window_ms: 900_000, max: 50 },
+    pub oauth: RateLimit = RateLimit { window_ms: 900_000, max: 60 },
+}
+
+pub struct Mcp {
+    pub path: str = "/mcp",
+    pub allowed_origins: Vec<str> = [],
+    pub dynamic_client_registration: bool = true,
+    pub access_token_ttl_ms: i64 = 3_600_000,
+    pub refresh_token_ttl_ms: i64 = 2_592_000_000,
+    /// Also serve clients that speak the 2025 protocol versions.
+    pub legacy_clients: bool = true,
+    /// Accept a client whose id is the HTTPS address of a document about it.
+    pub client_id_metadata_documents: bool = true,
+    /// What clients are told about the server.
+    pub server_name: str = "groot",
+    pub server_version: str = "1.0.0",
+    pub instructions: str = "",
+}
+
+/// The application's settings.
+pub struct Config {
+    pub app_name: str = "Groot",
+    /// How long a sign-in lasts (30 days).
+    pub session_ttl_ms: i64 = 2_592_000_000,
+    /// PBKDF2-SHA256 rounds for a new password.
+    pub password_iterations: u32 = 600_000,
+    pub jobs: Jobs = Jobs {},
+    pub rate_limits: RateLimits = RateLimits {},
+    pub mcp: Mcp = Mcp {},
+    /// debug, info, warn, error or silent.
+    pub log_level: str = "debug",
+    pub max_upload_bytes: u64 = 104_857_600,
+    /// Paths that take a POST or PUT of `max_upload_bytes`. The rest take 1 MiB. They need a
+    /// session, which is checked before the body is read.
+    pub upload_paths: Vec<str> = Vec.new(),
+    /// Requests handled at the same time.
+    pub workers: u64 = 16,
+    /// Paths whose `{name}` may hold a slash, sent as `%2F`. Elsewhere that is a 400. The
+    /// feature's own route needs `encoding: .Encoded` too.
+    pub slashed_paths: Vec<str> = Vec.new(),
+}
+
+/// The defaults for `env`.
+pub fn Config.default(env: Env) -> Config {
+    let c = Config {}
+    c.upload_paths = ["/api/v1/storage/files/upload"]
+    c.slashed_paths = ["/api/v1/jobs/schedule/{name}", "/api/v1/settings/{key}"]
+    c.log_level = if !env.log_level.is_empty() { env.log_level.clone() } else if env.is_test() { "silent" } else if env.is_production() { "info" } else { "debug" }
+    if env.is_test() { c.jobs.enabled = false; c.password_iterations = 1_000 }
+    c
+}
+
+test "an empty environment is a development one" {
+    let e = Env.parse([])?
+    assert e.mode == "development"
+    assert e.origin == "http://localhost:3000"
+    assert e.rp_id == "localhost"
+    assert e.trusted_proxies.len() == 8
+}
+
+test "production lists everything that is wrong" {
+    let r = try Env.parse([("APP_ENV", "production"), ("PORT", "abc"), ("ORIGIN", "example.com"), ("TRUSTED_PROXIES", "10.0.0.0/99")])
+    let .Err(e) = r else { assert false; return }
+    for name in ["PORT", "ORIGIN", "ADMIN_AUTH_KEY", "TRUSTED_PROXIES"] { assert e.message.contains(name) }
+}
+
+test "a production environment" {
+    let e = Env.parse([("APP_ENV", "production"), ("ADMIN_AUTH_KEY", "k"), ("ORIGIN", "https://app.example.com:8443/"), ("DATABASE_URL", "file:/data/x.db"), ("TRUSTED_PROXIES", "none")])?
+    assert e.origin == "https://app.example.com:8443"
+    assert e.rp_id == "app.example.com"
+    assert e.database_path == "/data/x.db"
+    assert e.uploads_dir == "/data/uploads"
+    assert e.trusted_proxies.is_empty()
+}

@@ -1,0 +1,10 @@
+/// The app's settings: change groot's defaults here.
+namespace app.config
+
+pub const NAME: str = "groot-blood"
+
+pub fn configure(env: groot.config.Env) -> groot.config.Config {
+    let c = groot.config.Config.default(env)
+    c.app_name = NAME.clone()
+    c
+}

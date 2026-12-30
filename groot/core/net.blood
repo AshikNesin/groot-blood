@@ -1,0 +1,121 @@
+/// Who is asking: client addresses behind proxies, and same-origin checks.
+namespace groot.net
+
+/// An address range such as `10.0.0.0/8`. IPv4 is kept in its IPv6-mapped form.
+@derive(Copy, Eq, Show)
+pub struct Cidr { hi: u64, lo: u64, bits: u64 }
+
+priv const MAPPED: u64 = 0xffff_0000_0000
+
+/// `ip` as 128 bits, IPv4 in `::ffff:0:0/96`.
+priv fn words(ip: http.Ip) -> (u64, u64) {
+    match ip { .V4 { addr } => (0, MAPPED | addr.to_u64()), .V6 { hi, lo } => (hi, lo) }
+}
+
+/// Reads an address or an address range.
+pub fn Cidr.parse(text: str) -> Option<Cidr> {
+    let slash = std.text.find(text, "/") ?? text.len()
+    let ip = http.parse_ip(text[0..slash])?
+    let v4 = ip is .V4 { .. }
+    let bits: u64 = if slash == text.len() { if v4 { 32 } else { 128 } } else {
+        std.text.parse_u64(text[slash + 1..text.len()]) catch { _ => return .None }
+    }
+    if bits > (if v4 { 32 } else { 128 }) { return .None }
+    let (hi, lo) = words(ip)
+    .Some(Cidr { hi, lo, bits: if v4 { bits + 96 } else { bits } })
+}
+
+priv fn mask(bits: u64) -> u64 {
+    if bits == 0 { 0 } else if bits >= 64 { std.u64.MAX } else { std.u64.MAX << (64 - bits) }
+}
+
+pub fn Cidr.contains(c: Cidr, ip: http.Ip) -> bool {
+    let (hi, lo) = words(ip)
+    let high = mask(c.bits)
+    let low = mask(std.u64.saturating_sub(c.bits, 64))
+    (hi & high) == (c.hi & high) && (lo & low) == (c.lo & low)
+}
+
+/// The client's address: the rightmost `X-Forwarded-For` entry that isn't a trusted proxy.
+///
+/// Blood's HTTP server doesn't tell a handler the TCP peer's address yet, so an app must sit
+/// behind a proxy that sets this header for clients to be told apart. Without the header, or
+/// with `TRUSTED_PROXIES=none`, every client is `direct`.
+pub fn client_address(req: http.Request) -> str needs { groot.Conf } {
+    let trusted = groot.Conf.env().trusted_proxies
+    if trusted.is_empty() { return "direct" }
+    client_address_in(all_values(req, "x-forwarded-for"), trusted)
+}
+
+/// Every line of header `name` (lowercase), joined with commas. A proxy may add its own line
+/// below the one the client sent.
+priv fn all_values(req: http.Request, name: str) -> str {
+    let at = req.head.headers
+    let rx = req.rx.view_of()
+    let from = at.off.to_u64()
+    let to = from + at.len.to_u64()
+    if to > rx.len { return "" }
+    let lines = std.text.from_utf8_lossy(rx[from..to])
+    let out: Vec<str> = []
+    for line in std.text.split(lines, "\r\n") {
+        let pair = std.text.split_once(line, ":") ?? continue
+        if std.text.ascii_lower_str(pair.before) == name { out.push(pair.after.clone()) }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn client_address_in(forwarded: str, trusted: [Cidr]) -> str {
+    let hops = std.text.split(forwarded, ",")
+    let leftmost = "direct"
+    let i = hops.len()
+    while i > 0 {
+        i -= 1
+        let text = std.text.trim(hops[i])
+        let .Some(ip) = http.parse_ip(text) else { continue }
+        leftmost = move text
+        if !(trusted.any { c => c.contains(ip) }) { break }
+    }
+    leftmost
+}
+
+/// The address a rate limit counts: an IPv6 client by its /64, which one host usually holds whole.
+pub fn rate_limit_key(address: str) -> str {
+    match http.parse_ip(address) {
+        .Some(.V6 { hi, .. }) => if hi == 0 { address.clone() } else { "${std.text.fmt_hex_u64(hi, 16)}::/64" },
+        _ => address.clone(),
+    }
+}
+
+/// Whether a request that changes something came from this site. A browser marks cross-site
+/// requests with `Sec-Fetch-Site`, or at least `Origin`. A client that sends neither (curl)
+/// carries no browser cookie to abuse.
+pub fn same_origin(req: http.Request) -> bool needs { groot.Conf } {
+    match req.method() { .Get | .Head | .Options => return true, _ => {} }
+    if req.header("Sec-Fetch-Site") is .Some(site) { return site == "same-origin" || site == "none" }
+    let .Some(origin) = req.header("Origin") else { return true }
+    if origin == groot.Conf.env().origin { return true }
+    let host = req.header("Host") ?? ""
+    !host.is_empty() && (origin == "http://$host" || origin == "https://$host")
+}
+
+test "an address range holds its addresses" {
+    let ten = Cidr.parse("10.0.0.0/8").get()?
+    assert ten.contains(http.parse_ip("10.200.3.4").get()?)
+    assert !ten.contains(http.parse_ip("11.0.0.1").get()?)
+    assert ten.contains(http.parse_ip("::ffff:10.0.0.1").get()?)
+    let six = Cidr.parse("fc00::/7").get()?
+    assert six.contains(http.parse_ip("fd00::1").get()?)
+    assert !six.contains(http.parse_ip("2001:db8::1").get()?)
+    assert Cidr.parse("10.0.0.0/33") is .None
+    assert Cidr.parse("nope") is .None
+}
+
+test "the client is the rightmost address that isn't a proxy" {
+    let trusted = [Cidr.parse("10.0.0.0/8").get()?]
+    assert client_address_in("1.2.3.4, 198.51.100.7", trusted) == "198.51.100.7"
+    assert client_address_in("1.2.3.4, 10.0.0.5", trusted) == "1.2.3.4"
+    assert client_address_in("10.0.0.7, 10.0.0.5", trusted) == "10.0.0.7"
+    assert client_address_in("", trusted) == "direct"
+    assert rate_limit_key("192.0.2.1") == "192.0.2.1"
+    assert rate_limit_key("2001:db8:1:2:3:4:5:6") == "20010db800010002::/64"
+}

@@ -1,0 +1,152 @@
+/// Credential public keys (COSE_Key, RFC 9052) and the signatures they verify.
+namespace groot.passkey
+
+priv const ES256: i64 = -7
+priv const EDDSA: i64 = -8
+priv const ES384: i64 = -35
+priv const ES512: i64 = -36
+priv const PS256: i64 = -37
+priv const PS384: i64 = -38
+priv const PS512: i64 = -39
+priv const RS256: i64 = -257
+priv const RS384: i64 = -258
+priv const RS512: i64 = -259
+
+/// Why a response was refused, in words for the error message.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+priv fn refused(why: str) -> Refused { Refused { why: why.clone() } }
+
+/// The key material of a public key.
+@derive(Eq, Show)
+priv enum Key {
+    /// `0x04`, x, y.
+    P256 { point: Vec<u8> }
+    P384 { point: Vec<u8> }
+    Ed25519 { key: Vec<u8> }
+    /// Modulus and exponent, big-endian without leading zeros.
+    Rsa { n: Vec<u8>, e: Vec<u8> }
+}
+
+/// A credential's public key and the algorithm it signs with.
+@derive(Eq, Show)
+priv struct CoseKey { alg: i64, key: Key }
+
+/// Definite lengths only, no duplicate keys and little nesting: what CTAP2 authenticators send.
+priv fn cbor_rules() -> cbor.Options {
+    cbor.Options { max_depth: 16, allow_indefinite: false, reject_duplicate_keys: true, allow_trailing: true }
+}
+
+/// The first CBOR item in `data` and how many bytes it takes.
+priv fn cbor_first(data: [u8]) -> (cbor.Value, u64) fails { cbor.Error } {
+    let doc = cbor.Doc.parse_with(data, cbor_rules())?
+    (doc.to_value(doc.root(), data), doc.consumed_bytes())
+}
+
+/// `data` as exactly one CBOR item.
+priv fn cbor_whole(data: [u8]) -> cbor.Value fails { cbor.Error } {
+    cbor.decode_with(data, cbor.Options { allow_trailing: false, ..cbor_rules() })?
+}
+
+/// The value under an integer key of a CBOR map. COSE labels may be negative.
+priv fn at_label(map: cbor.Value, label: i64) -> Option<cbor.Value> {
+    let .Map { entries } = map else { return .None }
+    for e in entries { if e.key.as_i64() == .Some(label) { return .Some(e.value.clone()) } }
+    .None
+}
+
+priv fn int_at(map: cbor.Value, label: i64) -> Option<i64> {
+    let .Some(v) = at_label(map, label) else { return .None }
+    v.as_i64()
+}
+
+/// The byte string under `label`, empty when there is none.
+priv fn bytes_at(map: cbor.Value, label: i64) -> Vec<u8> {
+    if at_label(map, label) is .Some(.Bytes { v }) { v.clone() } else { [] }
+}
+
+priv fn parse_cose(raw: [u8]) -> CoseKey fails { Refused } {
+    let map = cbor_whole(raw) catch { e => fail refused("credential public key: $e") }
+    if !(map is .Map { .. }) { fail refused("credential public key is not a CBOR map") }
+    let .Some(alg) = int_at(map, 3) else { fail refused("Credential public key was missing numeric alg") }
+    let .Some(kty) = int_at(map, 1) else { fail refused("Credential public key was missing numeric kty") }
+    let key = match kty {
+        1 => okp_key(map, alg)?,
+        2 => ec2_key(map, alg)?,
+        3 => rsa_key(map, alg)?,
+        _ => fail refused("Unsupported COSE key type $kty"),
+    }
+    CoseKey { alg, key }
+}
+
+priv fn okp_key(map: cbor.Value, alg: i64) -> Key fails { Refused } {
+    let crv = int_at(map, -1) ?? 0
+    if crv != 6 || alg != EDDSA { fail refused("Unexpected OKP curve $crv for alg $alg") }
+    let key = bytes_at(map, -2)
+    if key.len() != 32 { fail refused("Ed25519 public key has the wrong length") }
+    .Ed25519 { key }
+}
+
+priv fn ec2_key(map: cbor.Value, alg: i64) -> Key fails { Refused } {
+    let crv = int_at(map, -1) ?? 0
+    let x = bytes_at(map, -2)
+    let y = bytes_at(map, -3)
+    if x.is_empty() || y.is_empty() { fail refused("EC2 public key was missing x or y") }
+    let curve: tls.Curve = if crv == 1 && alg == ES256 { .P256 } else if crv == 2 && alg == ES384 { .P384 } else {
+        fail refused("Unexpected EC2 curve $crv for alg $alg")
+    }
+    if x.len() != curve.len() || y.len() != curve.len() { fail refused("EC2 public key coordinates have the wrong length") }
+    let point: Vec<u8> = [4]
+    point.append_cloned(x)
+    point.append_cloned(y)
+    if !tls.ec_point_valid(curve, point) { fail refused("EC2 public key is not a point on its curve") }
+    match curve { .P256 => .P256 { point }, .P384 => .P384 { point } }
+}
+
+priv fn rsa_key(map: cbor.Value, alg: i64) -> Key fails { Refused } {
+    let n = without_zeros(bytes_at(map, -1))
+    let e = without_zeros(bytes_at(map, -2))
+    if n.is_empty() || e.is_empty() { fail refused("RSA public key was missing n or e") }
+    let known: Vec<i64> = [RS256, RS384, RS512, PS256, PS384, PS512]
+    if !known.contains(alg) { fail refused("Unexpected RSA alg $alg") }
+    if !tls.rsa_key_ok(n, e) { fail refused("RSA public key must have 2048 to 8192 bits and an odd exponent of at least 65537") }
+    .Rsa { n, e }
+}
+
+priv fn without_zeros(bytes: Vec<u8>) -> Vec<u8> {
+    let start: u64 = 0
+    while start < bytes.len() && bytes[start] == 0 { start += 1 }
+    bytes.slice(start, bytes.len())
+}
+
+/// Whether `sig` is `key`'s signature of `data`. ECDSA signatures are ASN.1 DER, as WebAuthn
+/// sends them.
+priv fn verified(alg: i64, key: Key, data: [u8], sig: [u8]) -> bool {
+    let hash: tls.HashAlg = match alg {
+        ES384 | PS384 | RS384 => .Sha384,
+        ES512 | PS512 | RS512 => .Sha512,
+        _ => .Sha256,
+    }
+    let digest: Vec<u8> = Vec.filled(hash.len(), 0)
+    tls.hash_into(hash, data, mut digest)
+    let ecdsa = alg == ES256 || alg == ES384 || alg == ES512
+    try {
+        match key {
+            .P256 { point } => { if !ecdsa { return false }; tls.ecdsa_verify(.P256, point, digest, sig)? },
+            .P384 { point } => { if !ecdsa { return false }; tls.ecdsa_verify(.P384, point, digest, sig)? },
+            .Rsa { n, e } => match alg {
+                RS256 | RS384 | RS512 => tls.rsa_pkcs1_verify(n, e, hash, digest, sig)?,
+                PS256 | PS384 | PS512 => tls.rsa_pss_verify(n, e, hash, digest, sig)?,
+                _ => return false,
+            },
+            .Ed25519 { key: raw } => {
+                if alg != EDDSA || raw.len() != 32 || sig.len() != 64 { return false }
+                let k: [u8; 32] = [0; 32]
+                for i in 0..32 { k[i] = raw[i] }
+                return std.crypto.ed25519_verify_bytes(k, data, sig) is .Valid
+            },
+        }
+        true
+    } catch { _ => false }
+}

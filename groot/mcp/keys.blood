@@ -1,0 +1,63 @@
+/// API keys: secrets a user makes in Settings for scripts and clients without OAuth.
+namespace groot.mcp
+
+/// How much of a key is kept to show: its prefix and four more characters.
+priv const SHOWN: u64 = 13
+
+/// A key as its owner sees it.
+@derive(sql.Row, std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ApiKey {
+    pub id: i64,
+    pub name: str,
+    /// The first characters of the key, to tell keys apart.
+    pub prefix: str,
+    pub last_used_at: Option<groot.time.Time>,
+    /// Null: never.
+    pub expires_at: Option<groot.time.Time>,
+    pub created_at: groot.time.Time,
+}
+
+/// A new key. `secret` can't be read again: only its hash is stored.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CreatedKey { pub api_key: ApiKey, pub secret: str }
+
+/// `user_id`'s keys, newest first.
+pub fn list_keys(user_id: i64) -> Vec<ApiKey> needs { sql.Db, std.Log } fails { http.Answered } {
+    sql"SELECT id, name, prefix, last_used_at, expires_at, created_at FROM api_keys
+        WHERE user_id = $user_id ORDER BY created_at DESC, id DESC".query_as<ApiKey>() catch { e => fail groot.api.db(e) }
+}
+
+/// Makes a key that works for `days`, or for good.
+pub fn create_key(user_id: i64, name: str, days: Option<i64>) -> CreatedKey needs {
+    sql.Db, std.sys.Random, std.sys.Clock, std.Log,
+} fails { http.Answered } {
+    let secret = new_secret(API_KEY)?
+    let now = groot.time.now_ms()
+    let expires: Option<i64> = days.map { move d => now + d * 86_400_000 }
+    let api_key = sql"INSERT INTO api_keys (user_id, name, prefix, key_hash, expires_at, created_at, updated_at)
+        VALUES ($user_id, $name, ${secret[0..SHOWN]}, ${groot.auth.digest(secret)}, $expires, $now, $now)
+        RETURNING id, name, prefix, last_used_at, expires_at, created_at".returning_one<ApiKey>() catch { e => fail groot.api.db(e) }
+    CreatedKey { api_key, secret }
+}
+
+pub fn delete_key(user_id: i64, id: i64) needs { sql.Db, std.Log } fails { http.Answered } {
+    let n = sql"DELETE FROM api_keys WHERE id = $id AND user_id = $user_id".exec() catch { e => fail groot.api.db(e) }
+    if n == 0 { fail groot.api.not_found("API key not found") }
+}
+
+@derive(sql.Row)
+priv struct KeyRow { id: i64, user_id: i64 }
+
+/// Who `secret` signs in. `None` when it is unknown or expired.
+priv fn key_caller(secret: str) -> Option<Caller> needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    let now = groot.time.now_ms()
+    let row = sql"SELECT id, user_id FROM api_keys WHERE key_hash = ${groot.auth.digest(secret)}
+        AND (expires_at IS NULL OR expires_at > $now)".query_opt<KeyRow>() catch { e => fail groot.api.db(e) }
+    let .Some(key) = row else { return .None }
+    let .Some(user) = groot.auth.user_by_id(key.user_id)? else { return .None }
+    let _ = sql"UPDATE api_keys SET last_used_at = $now
+        WHERE id = ${key.id} AND (last_used_at IS NULL OR last_used_at < ${now - TOUCH_MS})".exec() catch { e => fail groot.api.db(e) }
+    .Some(Caller { user, via: .ApiKey, scopes: [SCOPE.clone()], client_id: "api_key:${key.id}" })
+}

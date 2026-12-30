@@ -1,0 +1,227 @@
+namespace groot.storage
+
+priv const BASE: str = "/api/v1/storage"
+
+/// A form as a browser sends it. A part without a file name is a field.
+priv fn upload(me: str, parts: Vec<(str, Option<str>, str)>) -> groot.testing.Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let body = ""
+    for (name, file, text) in parts {
+        body.push("--XX\r\nContent-Disposition: form-data; name=\"$name\"")
+        if file is .Some(f) { body.push("; filename=\"$f\"\r\nContent-Type: text/plain") }
+        body.push("\r\n\r\n$text\r\n")
+    }
+    body.push("--XX--\r\n")
+    groot.testing.call(.Post, "$BASE/files/upload", "$me\r\nContent-Type: multipart/form-data; boundary=XX", body)
+}
+
+priv fn refused(r: groot.testing.Answer, details: str) -> bool {
+    r.status == 400 && r.body == "{\"success\":false,\"error\":{\"code\":\"VALIDATION_ERROR\",\"message\":\"Validation failed\",\"details\":$details}}"
+}
+
+priv fn json(method: http.Method, path: str, me: str, body: str) -> groot.testing.Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} { groot.testing.call(method, "$BASE$path", "$me\r\nContent-Type: application/json", body) }
+
+test "upload, list, download, rename, delete" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                let up = upload(me, [("file", .Some("hello.txt"), "hello groot"), ("file", .Some("b.txt"), "bb"), ("folder", .None, "docs/")])
+                assert up.status == 200
+                assert up.body == r#"{"success":true,"data":{"uploadedFiles":["docs/hello.txt","docs/b.txt"],"failedFiles":[]}}"#
+                assert groot.testing.get("$BASE/files", me).body == r#"{"success":true,"data":[{"key":"docs/","name":"docs","size":0,"lastModified":null,"isDirectory":true}]}"#
+                let docs = groot.testing.get("$BASE/files?folder=docs", me).data<Vec<FileInfo>>()?
+                assert docs.len() == 2 && docs[0].key == "docs/b.txt" && docs[1].name == "hello.txt" && docs[1].size == 11
+                assert docs[1].last_modified is .Some(_) && !docs[1].is_directory
+
+                let d = groot.testing.get("$BASE/files/download?filePath=docs/hello.txt", me)
+                assert d.status == 200 && d.body == "hello groot"
+                assert d.raw.content_type == "text/plain; charset=utf-8"
+                assert d.header("Content-Disposition") == .Some("inline; filename=\"hello.txt\"")
+                assert d.header("X-Content-Type-Options") == .Some("nosniff")
+
+                let moved = json(.Put, "/files/rename", me, r#"{"oldPath":"docs/hello.txt","newPath":"docs/hi.txt"}"#)
+                assert moved.body == r#"{"success":true,"data":{"newPath":"docs/hi.txt"}}"#
+                let gone = json(.Put, "/files/rename", me, r#"{"oldPath":"docs/hello.txt","newPath":"x.txt"}"#)
+                assert gone.status == 404 && gone.body.contains("Source file not found: docs/hello.txt")
+                assert json(.Put, "/files/rename", me, r#"{"oldPath":"docs/hi.txt","newPath":"docs/hi.txt"}"#).status == 200
+                assert json(.Put, "/files/rename", me, r#"{"oldPath":"no","newPath":"no"}"#).status == 404
+                let del = json(.Delete, "/files", me, r#"{"filePaths":["docs/hi.txt","docs/never.txt"]}"#)
+                assert del.status == 204 && del.body == ""
+                let none = groot.testing.get("$BASE/files/download?filePath=docs/hi.txt", me)
+                assert none.status == 404 && none.body.contains("File not found: docs/hi.txt")
+            }
+        }
+    }
+}
+
+test "every route needs a session" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let routes: Vec<(http.Method, str)> = [
+                    (.Get, "/files"), (.Post, "/files/upload"), (.Get, "/files/download"), (.Delete, "/files"),
+                    (.Put, "/files/rename"), (.Post, "/folders"), (.Get, "/folders/download"), (.Delete, "/folders?folderPath=a"),
+                ]
+                for (method, path) in routes {
+                    let r = groot.testing.call(method, "$BASE$path", "", "")
+                    assert r.status == 401 && r.code() == "SESSION_INVALID"
+                }
+            }
+        }
+    }
+}
+
+test "downloads: names, active content and ranges" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                Store.put("x.svg", std.bytes.of_str("<svg onload=alert(1)/>"), "image/svg+xml")?
+                let svg = groot.testing.get("$BASE/files/download?filePath=x.svg", me)
+                assert svg.header("Content-Disposition") == .Some("attachment; filename=\"x.svg\"")
+                Store.put("intl/résumé.pdf", std.bytes.of_str("%PDF"), "application/pdf")?
+                let pdf = groot.testing.get("$BASE/files/download?filePath=intl/r%C3%A9sum%C3%A9.pdf", me)
+                assert pdf.header("Content-Disposition") == .Some("inline; filename=\"download\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf")
+                assert disposition_name("a\"b\r\nX: y.txt") == "filename=\"abX: y.txt\""
+
+                Store.put("n", std.bytes.of_str("0123456789"), "text/plain")?
+                let at = "$BASE/files/download?filePath=n"
+                for (range, status, body, header) in [
+                    ("bytes=2-4", 206u16, "234", "bytes 2-4/10"), ("bytes=7-", 206, "789", "bytes 7-9/10"),
+                    ("bytes=-3", 206, "789", "bytes 7-9/10"), ("bytes=0-999", 206, "0123456789", "bytes 0-9/10"),
+                    ("bytes=0-1,4-5", 200, "0123456789", ""), ("lines=1-2", 200, "0123456789", ""), ("bytes=9-2", 200, "0123456789", ""),
+                ] {
+                    let r = groot.testing.get(at, "$me\r\nRange: $range")
+                    assert r.status == status && r.body == body && (r.header("Content-Range") ?? "") == header
+                }
+                let past = groot.testing.get(at, "$me\r\nRange: bytes=10-")
+                assert past.status == 416 && past.header("Content-Range") == .Some("bytes */10") && past.code() == "RANGE_NOT_SATISFIABLE"
+                assert groot.testing.get(at, "$me\r\nRange: bytes=1-2\r\nIf-Range: \"x\"").status == 200
+            }
+        }
+    }
+}
+
+test "a form with a mistake stores nothing" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                assert refused(upload(me, [("folder", .None, "docs/")]), r#"{"file":["No file uploaded"]}"#)
+                assert refused(upload(me, [("file", .Some("sub/x.txt"), "x")]), r#"{"file.0":["Invalid file name"]}"#)
+                assert refused(upload(me, [("file", .Some("ok.txt"), "x"), ("file", .Some(".."), "x")]), r#"{"file.1":["Invalid file name"]}"#)
+                assert refused(upload(me, [("file", .None, "x")]), r#"{"file.0":["Input not instance of File"]}"#)
+                for folder in ["../escape", "a//b", "..", "a\\b"] {
+                    assert refused(upload(me, [("file", .Some("x.txt"), "x"), ("folder", .None, folder.clone())]), r#"{"folder":["Invalid folder path"]}"#)
+                }
+                assert refused(json(.Post, "/files/upload", me, "{}"), r#"{"file":["No file uploaded"]}"#)
+                let many: Vec<(str, Option<str>, str)> = []
+                for i in 0..51 { many.push(("file", .Some("f$i.txt"), "x")) }
+                assert refused(upload(me, many), r#"{"file":["At most 50 files per upload"]}"#)
+                let cut = groot.testing.call(.Post, "$BASE/files/upload", "$me\r\nContent-Type: multipart/form-data; boundary=XX", "--XX\r\nnonsense")
+                assert cut.status == 400 && cut.body.contains("Invalid form body")
+                assert Store.list(Listing {})?.objects.is_empty()
+                let ok = upload(me, [("file", .Some("a.txt"), "a"), ("folder", .None, "/bulk/inner")])
+                assert ok.body.contains(r#""uploadedFiles":["bulk/inner/a.txt"]"#)
+            }
+        }
+    }
+}
+
+test "paths that escape are refused" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                for path in ["../secret", "docs/../../etc/passwd", "/etc/passwd", "a%00b", "..%2Fsecret", "a%5Cb"] {
+                    assert refused(groot.testing.get("$BASE/files/download?filePath=$path", me), r#"{"filePath":["Invalid file path"]}"#)
+                }
+                assert refused(groot.testing.get("$BASE/files/download", me), r#"{"filePath":["Invalid input: expected string, received undefined"]}"#)
+                assert refused(groot.testing.get("$BASE/files?folder=a/../b", me), r#"{"folder":["Invalid folder path"]}"#)
+                assert refused(groot.testing.get("$BASE/folders/download?folderPath=..", me), r#"{"folderPath":["Invalid folder path"]}"#)
+                assert refused(groot.testing.call(.Delete, "$BASE/folders?folderPath=..%2F..", me), r#"{"folderPath":["Invalid folder path"]}"#)
+                assert refused(groot.testing.call(.Delete, "$BASE/folders?folderPath=%2F", me), r#"{"folderPath":["Folder path is required"]}"#)
+                assert refused(json(.Put, "/files/rename", me, r#"{"oldPath":"a.txt","newPath":"/b.txt"}"#), r#"{"newPath":["Invalid file path"]}"#)
+                assert refused(json(.Delete, "/files", me, r#"{"filePaths":["ok.txt","../x",""]}"#), r#"{"filePaths.1":["Invalid file path"],"filePaths.2":["File path is required","Invalid file path"]}"#)
+                assert refused(json(.Delete, "/files", me, r#"{"filePaths":[]}"#), r#"{"filePaths":["At least one file path is required"]}"#)
+                assert refused(json(.Delete, "/files", me, "{}"), r#"{"filePaths":["Invalid input: expected array, received undefined"]}"#)
+            }
+        }
+    }
+}
+
+test "folders: create, delete, zip" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                let made = json(.Post, "/folders", me, r#"{"folderPath":"archive/2025"}"#)
+                assert made.status == 200 && made.body == r#"{"success":true,"data":{"folderPath":"archive/2025/"}}"#
+                assert Store.head("archive/2025/.keep")?.size == 0
+                assert refused(json(.Post, "/folders", me, r#"{"folderPath":"/"}"#), r#"{"folderPath":["Folder path is required"]}"#)
+                assert refused(json(.Post, "/folders", me, "{}"), r#"{"folderPath":["Invalid input: expected string, received undefined"]}"#)
+                for key in ["archive/2025/r.txt", "archive/2025-old/kept.txt"] { Store.put(key, [], "")? }
+                assert groot.testing.call(.Delete, "$BASE/folders?folderPath=archive%2F2025%2F", me).body == r#"{"success":true,"data":{"deletedCount":2}}"#
+                assert Store.head("archive/2025-old/kept.txt")?.size == 0
+
+                let z = groot.testing.get("$BASE/folders/download?folderPath=archive", me)
+                assert z.status == 200 && z.raw.content_type == "application/zip"
+                assert z.header("Content-Disposition") == .Some("attachment; filename=\"archive.zip\"")
+                assert z.header("Cache-Control") == .Some("no-store, no-transform")
+                let whole = groot.testing.get("$BASE/folders/download", me)
+                assert whole.header("Content-Disposition") == .Some("attachment; filename=\"storage.zip\"")
+                let none = groot.testing.get("$BASE/folders/download?folderPath=nope", me)
+                assert none.status == 404 && none.body.contains("Folder not found: nope/")
+            }
+        }
+    }
+}
+
+test "a zip holds the folder's files, their times and its empty folders" {
+    provide { std.sys.Clock.Test, Store.Memory } {
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_772_600_767_000_000_000 })
+        for (key, text) in [("work/docs/a.txt", "alpha"), ("work/docs/sub/b.txt", "beta ✓"), ("work/docs/empty/.keep", ""), ("work/docs/.keep", ""), ("work/docs/zero.txt", ""), ("work/other.txt", "no")] {
+            Store.put(key, std.bytes.of_str(text), "")?
+        }
+        let z = zip_folder("work/docs/", 10_000)?
+        assert z.name == "docs.zip"
+        let a = zip.Archive.from_bytes(z.bytes)?
+        assert std.text.join(a.entries().to_vec().map { e => e.path.clone() }, ",") == "docs/,docs/a.txt,docs/empty/,docs/sub/b.txt,docs/zero.txt"
+        assert std.text.from_utf8_lossy(a.bytes("docs/sub/b.txt", zip.Options {})?) == "beta ✓"
+        assert dos_time(groot.time.Time.parse("2026-03-04T05:06:07.000Z")?) == 0x5C64_28C3
+        assert le32(z.bytes, 10) == 0x5C64_28C3
+        assert (try zip_folder("work/docs/", 100)) is .Err(.TooLarge { .. })
+        assert (try zip_folder("nope/", 100)) is .Err(.NotFound { key: "nope/" })
+    }
+}
+
+test "limits: uploads count against both" {
+    let conf = groot.config.Config.default(groot.config.Env.parse([("APP_ENV", "test")])?)
+    conf.rate_limits.storage = groot.config.RateLimit { window_ms: 60_000, max: 3 }
+    conf.rate_limits.upload = groot.config.RateLimit { window_ms: 60_000, max: 1 }
+    conf.max_upload_bytes = 200
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.Conf.Of(groot.config.Env.parse([("APP_ENV", "test")])?, move conf), sql.sqlite.Memory, groot.ratelimit.Limiter.Memory, Store.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.jobs.Off, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None, groot.Kit.Live, groot.Kit.Http.App } {
+                let me = groot.testing.sign_in()?
+                let big = upload(me, [("file", .Some("big.txt"), "b".repeat(300))])
+                assert big.status == 413 && big.body == r#"{"success":false,"error":{"code":"PAYLOAD_TOO_LARGE","message":"Payload Too Large"}}"#
+                assert upload(me, [("file", .Some("b.txt"), "b")]).code() == "UPLOAD_RATE_LIMIT_EXCEEDED"
+                assert groot.testing.get("$BASE/files", me).status == 200
+                let over = groot.testing.get("$BASE/files", me)
+                assert over.status == 429 && over.code() == "RATE_LIMIT_EXCEEDED"
+            }
+        }
+    }
+}

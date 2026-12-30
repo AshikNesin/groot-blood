@@ -1,0 +1,95 @@
+/// For tests: a whole app over an in-memory database, called without a socket.
+///
+/// ```
+/// test "todos need a session" {
+///     provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+///         provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+///             groot.db.migrate(app.migrations.ALL())?
+///             provide { .. the app's layers .. } {
+///                 assert groot.testing.get("/api/v1/todos").status == 401
+///             }
+///         }
+///     }
+/// }
+/// ```
+namespace groot.testing
+
+/// A test environment: quick password hashes, no job runner, rate limits left on.
+pub layer Conf: groot.Conf {
+    fn env() -> groot.config.Env { test_env([]) }
+    fn config() -> groot.config.Config { groot.config.Config.default(test_env([])) }
+}
+
+/// The same with extra variables.
+pub layer Conf.With(move vars: Vec<(str, str)>): groot.Conf {
+    fn env() -> groot.config.Env { test_env(vars) }
+    fn config() -> groot.config.Config { groot.config.Config.default(test_env(vars)) }
+}
+
+priv fn test_env(extra: Vec<(str, str)>) -> groot.config.Env {
+    let vars: Vec<(str, str)> = [("APP_ENV", "test")]
+    vars.append_cloned(extra)
+    groot.config.Env.parse(vars) catch { _ => groot.config.Env { mode: "test" } }
+}
+
+/// An answer: its status, body text and headers.
+pub struct Answer { pub status: u16, pub body: str, pub raw: http.Response }
+
+pub fn Answer.header(a: Answer, name: str) -> Option<str> { groot.api.response_header(a.raw, name) }
+
+/// The payload under `data`, decoded. A test fails on a shape that isn't `T`.
+pub fn Answer.data<T: std.Json>(a: Answer) -> T fails { std.json.Bad } { std.json.decode<Envelope<T>>(a.body)?.data }
+
+/// The error code (`""` when the call succeeded).
+pub fn Answer.code(a: Answer) -> str {
+    let e = std.json.decode<Failure>(a.body) catch { _ => return "" }
+    e.error.code.clone()
+}
+
+@derive(std.Json)
+priv struct Envelope<T> { data: T }
+@derive(std.Json)
+priv struct Failure { error: FailureBody }
+@derive(std.Json)
+priv struct FailureBody { code: str }
+
+/// Sends one request through everything a real one passes (envelope, CORS, UI, logging).
+/// `headers` are lines such as `"Authorization: Bearer x\r\nX-A: b"`.
+pub fn call(method: http.Method, target: str, headers: str = "", body: str = "") -> Answer needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    let router = http.compile_app() catch { e => return Answer { status: 0, body: "route conflict: ${std.text.show(e)}", raw: http.Response.status(500) } }
+    let r = provide { Whole(router) } { http.call(method, target, headers, body) }
+    let text = std.bytes.to_str(r.body.as_bytes()) ?? ""
+    Answer { status: r.status, body: text, raw: r }
+}
+
+pub fn get(target: str, headers: str = "") -> Answer needs { http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    call(.Get, target, headers)
+}
+
+/// Creates the first account and returns the header line that signs requests in as it.
+pub fn sign_in() -> str needs { http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.json.Bad } {
+    let r = call(.Post, "/api/v1/auth/setup", "Content-Type: application/json", "{\"email\":\"ada@example.com\",\"password\":\"correct horse\"}")
+    let token = r.data<Token>()?.token
+    "Authorization: Bearer $token"
+}
+
+@derive(std.Json)
+priv struct Token { token: str }
+
+/// The server's whole path as one `http.App`, so `http.call` can build the request.
+priv layer Whole(router: view http.Router): http.App needs {
+    http.App, groot.Conf, sql.Db, std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random,
+} {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response { groot.server.answer(router, mut req) }
+}
+
+/// What the kit needs, with files in memory and no jobs, MCP tools or network.
+pub layer Quiet = { groot.jobs.Off, groot.storage.Store.Memory, groot.Streams.Memory, groot.mcp.Tools.None, groot.mcp.Documents.None }
+
+/// The kit's routes over [[Quiet]]. To test your own MCP tools, provide `groot.testing.Quiet`,
+/// your tools, then `groot.Kit.Live`. To replace one of the layers in it, provide yours in an
+/// inner `provide`.
+pub layer Kit = { Quiet, groot.Kit.Live }

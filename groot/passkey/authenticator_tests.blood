@@ -1,0 +1,131 @@
+/// For tests: an authenticator in software, with a real key. It makes what a browser would send.
+namespace groot.passkey
+
+pub struct SoftAuthenticator {
+    alg: i64 = ES256,
+    /// The private key.
+    seed: [u8; 32],
+    id: Vec<u8>,
+    rp_id: str = "localhost",
+    origin: str = "http://localhost:3000",
+    /// User present and verified.
+    flags: u8 = 0x05,
+    counter: u32 = 0,
+    /// How far the counter moves per sign-in: 0 for a synced passkey.
+    step: u32 = 1,
+}
+
+/// An authenticator whose key and credential id come from `n` (1 to 255).
+priv fn soft(n: u8, alg: i64) -> SoftAuthenticator {
+    SoftAuthenticator { alg, seed: [n; 32], id: Vec.filled(16, n) }
+}
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+pub fn SoftAuthenticator.id_text(a: SoftAuthenticator) -> str { b64(a.id) }
+
+priv fn seed48(a: SoftAuthenticator) -> [u8; 48] { [a.seed[0]; 48] }
+
+/// The public key as a COSE_Key.
+pub fn SoftAuthenticator.cose(a: SoftAuthenticator) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    if a.alg == EDDSA {
+        e.map(4)
+        e.i64(1); e.i64(1); e.i64(3); e.i64(a.alg); e.i64(-1); e.i64(6); e.i64(-2)
+        e.bytes(std.crypto.ed25519_public(a.seed))
+        return e.finish()
+    }
+    let point = std.bytes.Bytes.new()
+    if a.alg == ES384 { tls.p384_public(seed48(a), mut point) } else { tls.p256_public(a.seed, mut point) }
+    let half = (point.len() - 1) / 2
+    let raw = point.view_of()
+    e.map(5)
+    e.i64(1); e.i64(2); e.i64(3); e.i64(a.alg); e.i64(-1)
+    e.i64(if a.alg == ES384 { 2 } else { 1 })
+    e.i64(-2); e.bytes(raw[1..1 + half]); e.i64(-3); e.bytes(raw[1 + half..1 + 2 * half])
+    e.finish()
+}
+
+pub fn SoftAuthenticator.sign(a: SoftAuthenticator, data: [u8]) -> Vec<u8> {
+    if a.alg == EDDSA { return std.crypto.ed25519_sign_bytes(a.seed, data).to_vec() }
+    if a.alg == ES384 {
+        let digest: Vec<u8> = Vec.filled(48, 0)
+        tls.hash_into(.Sha384, data, mut digest)
+        return tls.ecdsa_p384_sign(seed48(a), digest)
+    }
+    tls.ecdsa_p256_sign(a.seed, std.crypto.sha256(data))
+}
+
+priv fn client_json(kind: str, challenge: str, origin: str) -> str {
+    "{\"type\":\"$kind\",\"challenge\":\"$challenge\",\"origin\":\"$origin\",\"crossOrigin\":false}"
+}
+
+pub fn SoftAuthenticator.auth_data(a: SoftAuthenticator, flags: u8) -> Vec<u8> {
+    let out = std.crypto.sha256(std.bytes.of_str(a.rp_id)).to_vec()
+    out.push(flags)
+    out.push_u32_be(a.counter)
+    if flags & HAS_CREDENTIAL != 0 {
+        for i: u8 in 0..16 { out.push(i) }
+        out.push_u16_be(a.id.len().to_u16())
+        out.push_bytes(a.id)
+        out.push_bytes(a.cose())
+    }
+    out
+}
+
+/// An attestation object.
+priv fn attested(format: str, statement: [u8], auth_data: [u8]) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.map(3)
+    e.text("fmt"); e.text(format)
+    e.text("attStmt"); e.raw(statement)
+    e.text("authData"); e.bytes(auth_data)
+    e.finish()
+}
+
+priv const EMPTY_MAP: [u8; 1] = [0xa0]
+
+/// A "packed" statement signed by `signer`, with the certificate when there is one.
+priv fn packed(signer: SoftAuthenticator, auth_data: [u8], client: str, certificate: str) -> Vec<u8> {
+    let sig = signer.sign(joined(auth_data, std.crypto.sha256(std.bytes.of_str(client))))
+    let e = cbor.Encoder.new()
+    e.map(if certificate.is_empty() { 2 } else { 3 })
+    e.text("alg"); e.i64(signer.alg)
+    e.text("sig"); e.bytes(sig)
+    if !certificate.is_empty() {
+        e.text("x5c"); e.array(1); e.bytes(from_b64(certificate) ?? [])
+    }
+    e.finish()
+}
+
+/// The JSON of a new credential around `object`.
+pub fn SoftAuthenticator.created(a: SoftAuthenticator, client: str, object: [u8]) -> str {
+    let id = a.id_text()
+    "{\"id\":\"$id\",\"rawId\":\"$id\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"${b64(std.bytes.of_str(client))}\",\"attestationObject\":\"${b64(object)}\",\"transports\":[\"internal\",\"hybrid\"]},\"authenticatorAttachment\":\"platform\",\"clientExtensionResults\":{}}"
+}
+
+/// What `navigator.credentials.create()` returns, without attestation.
+pub fn SoftAuthenticator.create(a: SoftAuthenticator, challenge: str, extra_flags: u8 = 0) -> str {
+    let object = attested("none", EMPTY_MAP, a.auth_data(a.flags | HAS_CREDENTIAL | extra_flags))
+    a.created(client_json("webauthn.create", challenge, a.origin), object)
+}
+
+/// The same with a "packed" statement by `signer`.
+pub fn SoftAuthenticator.create_packed(a: SoftAuthenticator, challenge: str, signer: SoftAuthenticator, certificate: str) -> str {
+    let client = client_json("webauthn.create", challenge, a.origin)
+    let auth_data = a.auth_data(a.flags | HAS_CREDENTIAL)
+    a.created(client, attested("packed", packed(signer, auth_data, client, certificate), auth_data))
+}
+
+/// What `navigator.credentials.get()` returns.
+pub fn SoftAuthenticator.get(mut a: SoftAuthenticator, challenge: str) -> str {
+    a.counter += a.step
+    let client = client_json("webauthn.get", challenge, a.origin)
+    let auth_data = a.auth_data(a.flags)
+    let sig = a.sign(joined(auth_data, std.crypto.sha256(std.bytes.of_str(client))))
+    assertion(a.id_text(), b64(std.bytes.of_str(client)), b64(auth_data), b64(sig))
+}
+
+priv fn assertion(id: str, client: str, auth_data: str, sig: str) -> str {
+    "{\"id\":\"$id\",\"rawId\":\"$id\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"$client\",\"authenticatorData\":\"$auth_data\",\"signature\":\"$sig\",\"userHandle\":null},\"authenticatorAttachment\":\"platform\",\"clientExtensionResults\":{}}"
+}

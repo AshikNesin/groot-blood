@@ -1,0 +1,159 @@
+/// JSON Schemas: fitting one to what a provider takes, and checking an answer against it.
+namespace groot.ai
+
+/// Keywords Claude refuses. The answer is checked for them here instead.
+priv const NOT_FOR_CLAUDE: [str; 8] = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems", "maxItems", "uniqueItems"]
+
+/// `schema` with `additionalProperties: false` on every object that lists its fields, so a model
+/// doesn't add its own. `claude` also leaves out the keywords that API refuses.
+priv fn fit_schema(schema: str, claude: bool) -> str fails { Error } {
+    let doc = std.json.Doc.parse(schema) catch { _ => fail Error.Usage { message: "the schema is not JSON" } }
+    let out = ""
+    fit(doc.root(), claude, mut out)?
+    out
+}
+
+priv fn fit(n: std.json.DocNode, claude: bool, mut out: str) fails { Error } {
+    if !n.is_object() { out.push(raw(n)); return }
+    out.push("{")
+    let first = true
+    let fields = n.fields()
+    while fields.next(n) is .Some(f) {
+        let key = f.key_str()
+        if claude && (NOT_FOR_CLAUDE.any { k => k == key }) { continue }
+        if claude && key == "oneOf" { key = "anyOf" }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(key))
+        out.push(":")
+        match key {
+            "properties" | "$$defs" => {
+                out.push("{")
+                let start = true
+                let props = f.value.fields()
+                while props.next(f.value) is .Some(p) {
+                    if !start { out.push(",") }
+                    start = false
+                    out.push(std.json.encode(p.key_str()))
+                    out.push(":")
+                    fit(p.value, claude, mut out)?
+                }
+                out.push("}")
+            },
+            "items" => fit(f.value, claude, mut out)?,
+            "additionalProperties" => {
+                if claude && (f.value.as_bool() ?? true) {
+                    fail Error.Usage { message: "Claude can't fill a map with keys of its own: use a list of key and value" }
+                }
+                fit(f.value, claude, mut out)?
+            },
+            "anyOf" | "oneOf" | "allOf" => {
+                out.push("[")
+                let start = true
+                let items = f.value.elems()
+                while items.next(f.value) is .Some(i) {
+                    if !start { out.push(",") }
+                    start = false
+                    fit(i, claude, mut out)?
+                }
+                out.push("]")
+            },
+            _ => out.push(raw(f.value)),
+        }
+    }
+    if n.get("properties") is .Some(_) && n.get("additionalProperties") is .None { out.push(",\"additionalProperties\":false") }
+    out.push("}")
+}
+
+priv fn raw(n: std.json.DocNode) -> str { std.bytes.to_str(n.raw_bytes()) ?? "null" }
+
+/// Adds one line to `problems` for each place where `v` doesn't follow `schema`. It knows the
+/// keywords `std.JsonSchema` writes and ignores the rest.
+priv fn check(schema: std.json.DocNode, v: std.json.DocNode, path: str, mut problems: Vec<str>) {
+    let at = if path.is_empty() { "" } else { "$path: " }
+    if schema.get("type") is .Some(t) {
+        let types = names(t)
+        if !types.is_empty() && !(types.any { name => is_type(name, v) }) {
+            problems.push("${at}expected ${std.text.join(types, " or ")}, received ${kind_name(v)}")
+            return
+        }
+    }
+    if schema.get("const") is .Some(want) {
+        if want.encode() != v.encode() { problems.push("${at}${v.encode()} is not ${want.encode()}"); return }
+    }
+    if schema.get("enum") is .Some(options) {
+        let found = false
+        let each = options.elems()
+        while each.next(options) is .Some(o) { if o.encode() == v.encode() { found = true } }
+        if !found { problems.push("${at}${v.encode()} is not one of ${options.encode()}"); return }
+    }
+    for key in ["oneOf", "anyOf"] {
+        let .Some(options) = schema.get(key) else { continue }
+        let fits = false
+        let each = options.elems()
+        while each.next(options) is .Some(o) {
+            let mine: Vec<str> = []
+            check(o, v, path, mut mine)
+            if mine.is_empty() { fits = true }
+        }
+        if !fits { problems.push("${at}fits none of the allowed forms"); return }
+    }
+    if v.as_f64() is .Some(x) {
+        if number(schema, "minimum") is .Some(low) { if x < low { problems.push("${at}must be at least ${raw_of(schema, "minimum")}") } }
+        if number(schema, "maximum") is .Some(high) { if x > high { problems.push("${at}must be at most ${raw_of(schema, "maximum")}") } }
+    }
+    if v.is_array() {
+        if number(schema, "minItems") is .Some(low) { if v.len().to_f64() < low { problems.push("${at}needs at least ${raw_of(schema, "minItems")} items") } }
+        if number(schema, "maxItems") is .Some(high) { if v.len().to_f64() > high { problems.push("${at}may have at most ${raw_of(schema, "maxItems")} items") } }
+        if schema.get("items") is .Some(item) {
+            let each = v.elems()
+            let i: u64 = 0
+            while each.next(v) is .Some(e) { check(item, e, "$path[$i]", mut problems); i += 1 }
+        }
+    }
+    if v.is_object() { check_fields(schema, v, path, mut problems) }
+}
+
+priv fn check_fields(schema: std.json.DocNode, v: std.json.DocNode, path: str, mut problems: Vec<str>) {
+    let under = if path.is_empty() { "" } else { "$path." }
+    if schema.get("required") is .Some(wanted) {
+        for name in names(wanted) { if v.get(name) is .None { problems.push("$under$name: required") } }
+    }
+    let props = schema.get("properties")
+    let extra = schema.get("additionalProperties")
+    let each = v.fields()
+    while each.next(v) is .Some(f) {
+        let name = f.key_str()
+        let known: Option<std.json.DocNode> = if props is .Some(p) { p.get(name) } else { .None }
+        if known is .Some(s) { check(s, f.value, "$under$name", mut problems); continue }
+        if extra is .Some(e) {
+            if e.is_object() { check(e, f.value, "$under$name", mut problems) }
+            else if e.as_bool() == .Some(false) { problems.push("$under$name: unexpected field") }
+        }
+    }
+}
+
+/// A string, or the strings in a list.
+priv fn names(n: std.json.DocNode) -> Vec<str> {
+    if n.as_str() is .Some(s) { return [s] }
+    let out: Vec<str> = []
+    let each = n.elems()
+    while each.next(n) is .Some(e) { if e.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+priv fn number(schema: std.json.DocNode, key: str) -> Option<f64> { if schema.get(key) is .Some(n) { n.as_f64() } else { .None } }
+priv fn raw_of(schema: std.json.DocNode, key: str) -> str { if schema.get(key) is .Some(n) { raw(n) } else { "" } }
+
+priv fn is_type(name: str, v: std.json.DocNode) -> bool {
+    match name {
+        "integer" => v.as_i64() is .Some(_) || v.as_u64() is .Some(_),
+        "number" => v.is_number(),
+        "object" | "array" | "string" | "boolean" | "null" => kind_name(v) == name,
+        _ => true,
+    }
+}
+
+priv fn kind_name(v: std.json.DocNode) -> str {
+    match v.kind() { .Null => "null", .Bool => "boolean", .Number => "number", .Str => "string", .Array => "array", .Object => "object" }
+}

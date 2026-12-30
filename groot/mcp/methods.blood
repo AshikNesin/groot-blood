@@ -1,0 +1,213 @@
+/// What the server answers to each JSON-RPC method.
+namespace groot.mcp
+
+priv enum Answer { Result(std.json.Value), Failed(RpcError) }
+
+/// The answer as a JSON-RPC message, its keys in the SDK's order.
+priv fn wire(a: Answer, id: std.json.Value) -> std.json.Value {
+    match a {
+        .Result(r) => object([("result", r.clone()), ("jsonrpc", text("2.0")), ("id", id.clone())]),
+        .Failed(e) => object([("jsonrpc", text("2.0")), ("id", id.clone()), ("error", error_json(e))]),
+    }
+}
+
+priv fn error_json(e: RpcError) -> std.json.Value {
+    let o = object([("code", int(e.code)), ("message", text(e.message))])
+    match e.data { .Some(d) => with_key(o, "data", d), .None => o }
+}
+
+/// Whether this server has an answer for `method` in the protocol the client speaks.
+priv fn handles(method: str, modern: bool) -> bool {
+    match method {
+        "tools/list" | "tools/call" => true,
+        "server/discover" => modern,
+        "initialize" | "ping" => !modern,
+        _ => false,
+    }
+}
+
+/// Answers one request. Notifications its tool sent are added to `notes`.
+priv fn answer(m: Message, caller: Caller, modern: bool, mut notes: Vec<std.json.Value>) -> Answer needs { Tools, groot.Conf, std.Log } {
+    if !handles(m.method, modern) { return .Failed(RpcError { code: METHOD_NOT_FOUND, message: "Method not found" }) }
+    let a: Answer = match m.method {
+        "initialize" => initialize(m.params),
+        "server/discover" => .Result(with_instructions(object([("supportedVersions", array([text(PROTOCOL)])), ("capabilities", capabilities())]))),
+        "tools/list" => list_tools(m.params, caller, modern),
+        "tools/call" => call_tool(m.params, caller, modern, mut notes),
+        _ => .Result(object([])),
+    }
+    if modern { stamped(a, m.method) } else { a }
+}
+
+/// What a current client expects on every result: that it is complete, how long to keep it, and
+/// who answered.
+priv fn stamped(a: Answer, method: str) -> Answer needs { groot.Conf } {
+    let .Result(r) = a else { return a.clone() }
+    let out = with_key(r, "resultType", text("complete"))
+    if method != "tools/call" { out = with_key(with_key(out, "ttlMs", int(0)), "cacheScope", text("private")) }
+    .Result(with_key(out, "_meta", object([(META_SERVER, server_info())])))
+}
+
+priv fn server_info() -> std.json.Value needs { groot.Conf } {
+    let c = groot.Conf.config().mcp
+    object([("name", text(c.server_name)), ("version", text(c.server_version))])
+}
+
+priv fn capabilities() -> std.json.Value { object([("tools", object([("listChanged", yes())]))]) }
+
+priv fn with_instructions(result: std.json.Value) -> std.json.Value needs { groot.Conf } {
+    let words = groot.Conf.config().mcp.instructions
+    if words.is_empty() { result.clone() } else { with_key(result, "instructions", text(words)) }
+}
+
+/// Starts a client of the older revisions, in its version when the server knows it.
+priv fn initialize(params: std.json.Value) -> Answer needs { groot.Conf } {
+    let problems = initialize_problems(params)
+    if !problems.is_empty() { return .Failed(RpcError { code: INTERNAL_ERROR, message: zod_error(problems) }) }
+    let asked = str_at(params, "protocolVersion") ?? ""
+    let version = if is_legacy(asked) { asked } else { LEGACY[0].clone() }
+    .Result(with_instructions(object([("protocolVersion", text(version)), ("capabilities", capabilities()), ("serverInfo", server_info())])))
+}
+
+priv fn is_legacy(version: str) -> bool { LEGACY.any { v => v == version } }
+
+priv fn initialize_problems(params: std.json.Value) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    if !params.is_object() { return [wrong_type("object", .None, ["params"])] }
+    expect("string", params, "protocolVersion", true, ["params"], mut out)
+    expect("object", params, "capabilities", true, ["params"], mut out)
+    let offered = params.get("capabilities") ?? .Null
+    for name in ["experimental", "roots", "sampling", "elicitation", "tasks", "extensions"] {
+        expect("object", offered, name, false, ["params", "capabilities"], mut out)
+    }
+    expect("object", params, "clientInfo", true, ["params"], mut out)
+    let client = params.get("clientInfo") ?? .Null
+    if client.is_object() {
+        for name in ["name", "title", "version", "websiteUrl", "description"] {
+            expect("string", client, name, name == "name" || name == "version", ["params", "clientInfo"], mut out)
+        }
+    }
+    out
+}
+
+/// Notes a value under `key` that isn't a `kind`, or that is missing though required.
+priv fn expect(kind: str, v: std.json.Value, key: str, required: bool, path: Vec<str>, mut out: Vec<Issue>) {
+    let here = v.get_view(key)
+    if here is .None && !required { return }
+    if type_name(here) != kind { out.push(wrong_type(kind, here, below(path, key))) }
+}
+
+/// Issues as a Zod error prints itself: an indented JSON list.
+priv fn zod_error(issues: Vec<Issue>) -> str {
+    let list = array(issues.map { i =>
+        object([("expected", text(i.expected)), ("code", text("invalid_type")), ("path", array(i.path.map { p => text(p) })), ("message", text(i.message))])
+    })
+    std.json.format_pretty(list.encode()) ?? list.encode()
+}
+
+/// The tools `caller` may use, the kit's first.
+priv fn tools_for(caller: Caller) -> Vec<Tool> needs { Tools } {
+    let out = [whoami()].to_vec()
+    out.append_move(Tools.list(caller))
+    out
+}
+
+priv fn list_tools(params: std.json.Value, caller: Caller, modern: bool) -> Answer needs { Tools } {
+    let problems: Vec<Issue> = []
+    expect("string", params, "cursor", false, ["params"], mut problems)
+    if !problems.is_empty() { return .Failed(RpcError { code: INTERNAL_ERROR, message: zod_error(problems) }) }
+    .Result(object([("tools", array(tools_for(caller).map { t => tool_json(t, modern) }))]))
+}
+
+priv fn tool_json(t: Tool, modern: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", text(t.name))
+    if !t.title.is_empty() { o.push("title", text(t.title)) }
+    if !t.description.is_empty() { o.push("description", text(t.description)) }
+    o.push("inputSchema", t.input)
+    if t.hints is .Some(h) { o.push("annotations", to_value(h)) }
+    if t.output is .Some(schema) { o.push("outputSchema", if modern || is_object_schema(schema) { schema.clone() } else { wrapped_schema(schema) }) }
+    o.finish()
+}
+
+priv fn is_object_schema(schema: std.json.Value) -> bool { str_at(schema, "type") == .Some("object") }
+
+/// Older clients take only objects as structured content, so anything else goes to them as
+/// `{"result": ..}`.
+priv fn wrapped_schema(schema: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if schema.get_view("$$schema") is .Some(draft) { o.push("$$schema", draft) }
+    o.push("type", text("object"))
+    o.push("properties", object([("result", schema.clone())]))
+    o.push("required", array([text("result")]))
+    o.finish()
+}
+
+priv fn call_problems(params: std.json.Value, modern: bool) -> Vec<Issue> {
+    let out: Vec<Issue> = []
+    if !params.is_object() { return [wrong_type("object", .None, ["params"])] }
+    if !modern {
+        expect("object", params, "task", false, ["params"], mut out)
+        expect("number", params.get("task") ?? .Null, "ttl", false, ["params", "task"], mut out)
+    }
+    expect("string", params, "name", true, ["params"], mut out)
+    if params.get_view("arguments") is .Some(a) { if !a.is_object() { out.push(wrong_type("record", .Some(a), ["params", "arguments"])) } }
+    if modern { expect("string", params, "requestState", false, ["params"], mut out) }
+    out
+}
+
+priv fn call_tool(params: std.json.Value, caller: Caller, modern: bool, mut notes: Vec<std.json.Value>) -> Answer needs { Tools, std.Log } {
+    let problems = call_problems(params, modern)
+    if !problems.is_empty() { return .Failed(RpcError { code: INVALID_PARAMS, message: "Invalid tools/call request: ${zod_error(problems)}" }) }
+    let name = str_at(params, "name") ?? ""
+    for t in tools_for(caller) {
+        if t.name == name {
+            let call = Call { name, caller: caller.clone(), arguments: params.get("arguments") ?? object([]), notes: [] }
+            let reply = run_tool(t, mut call)
+            notes.append_move(std.mem.take(mut call.notes))
+            return .Result(reply_json(reply, t, modern))
+        }
+    }
+    .Failed(RpcError { code: INVALID_PARAMS, message: "Tool $name not found" })
+}
+
+/// Checks the arguments, runs the tool and checks what it answers. A problem at any step is an
+/// error the model reads, not a protocol error.
+priv fn run_tool(t: Tool, mut call: Call) -> Reply needs { Tools } {
+    let problems = validate(call.arguments, t.input)
+    if !problems.is_empty() { return Reply.error("Input validation error: Invalid arguments for tool ${t.name}: ${join_issues(problems)}") }
+    let reply = if t.name == "whoami" { Reply.of(Identity { email: call.caller.user.email.clone(), via: call.caller.via }) } else {
+        Tools.call(mut call) catch { http.Answered { answer: refusal } => return Reply.error(reason(refusal)) }
+    }
+    let .Some(schema) = t.output else { return reply }
+    if reply.is_error { return reply }
+    let .Some(given) = reply.structured else {
+        return Reply.error("Output validation error: Tool ${t.name} has an output schema but no structured content was provided")
+    }
+    let wrong = validate(given, schema)
+    if wrong.is_empty() { return reply }
+    Reply.error("Output validation error: Invalid structured content for tool ${t.name}: ${join_issues(wrong)}")
+}
+
+/// What the model reads of a refusal. A server error, which was logged, says nothing more.
+priv fn reason(refusal: http.Response) -> str {
+    let hidden = "Internal server error"
+    if refusal.status >= 500 { return hidden }
+    let body = parse_json(std.bytes.to_str(refusal.body.as_bytes()) ?? "") ?? .Null
+    str_at(body, "message") ?? hidden
+}
+
+priv fn reply_json(r: Reply, t: Tool, modern: bool) -> std.json.Value {
+    let content = r.content.map { c => block(c) }
+    let o = std.json.object()
+    let structured: Option<std.json.Value> = .None
+    if r.structured is .Some(v) {
+        if !v.is_object() && !(r.content.any { c => c is .Text { .. } }) { content.push(object([("type", text("text")), ("text", text(v.encode()))])) }
+        let as_is = modern || (v.is_object() && (match t.output { .Some(s) => is_object_schema(s), .None => true }))
+        structured = .Some(if as_is { v.clone() } else { object([("result", v.clone())]) })
+    }
+    o.push("content", array(content))
+    if structured is .Some(v) { o.push("structuredContent", v) }
+    if r.is_error { o.push("isError", yes()) }
+    o.finish()
+}

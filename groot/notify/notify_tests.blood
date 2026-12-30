@@ -1,0 +1,67 @@
+namespace groot.notify
+
+priv fn keys() -> Vec<(str, str)> { [("PUSHOVER_USER_KEY", "user-key"), ("PUSHOVER_API_TOKEN", "api-token")] }
+
+/// Pushover, as far as the tests go: no message leaves the machine.
+priv fn pushover(status: u16) -> http.ClientStubConfig {
+    http.ClientStubConfig { routes: [http.StubRoute.text(.Post, .Url { url: PUSHOVER }, status, "{\"status\":1}")] }
+}
+
+priv fn form() -> str needs { http.ClientStubCtrl } {
+    let sent = http.ClientStubCtrl.requests()
+    if sent.len() != 1 { return "${sent.len()} requests" }
+    match sent[0].body { .Bytes(b) => b.to_str() ?? "", .Text(t) => t.clone(), _ => "no body" }
+}
+
+test "nothing is sent without both keys" {
+    let cases: Vec<Vec<(str, str)>> = [[], [("PUSHOVER_USER_KEY", "user-key")], [("PUSHOVER_API_TOKEN", "api-token"), ("PUSHOVER_USER_KEY", " ")]]
+    for vars in cases {
+        provide { http.Client.Stub(pushover(200)), groot.testing.Conf.With(vars.clone()), std.Log.Null } {
+            assert !send(title: "t", message: "m")?
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "a message has every field" {
+    provide { http.Client.Stub(pushover(200)), groot.testing.Conf.With(keys()), std.Log.Null } {
+        assert send(Notification { title: "Server started", message: "on port 3000 & up", priority: 1, url: "https://example.com", url_title: "Open" })?
+        assert form() == "token=api-token&user=user-key&title=Server+started&message=on+port+3000+%26+up&priority=1&url=https%3A%2F%2Fexample.com&url_title=Open"
+        assert http.ClientStubCtrl.requests()[0].headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+    }
+}
+
+test "an emergency says how long to repeat" {
+    provide { http.Client.Stub(pushover(200)), groot.testing.Conf.With(keys()), std.Log.Null } {
+        assert send(Notification { title: "t", message: "m", priority: 2 })?
+        assert form().ends_with("&priority=2&retry=60&expire=3600")
+    }
+}
+
+test "the startup message, in production only" {
+    provide { http.Client.Stub(pushover(200)), groot.testing.Conf.With(keys()), std.Log.Null } {
+        server_started()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    let vars = keys()
+    vars.push(("APP_ENV", "production"))
+    vars.push(("ADMIN_AUTH_KEY", "k"))
+    let env = groot.config.Env.parse(vars)?
+    let config = groot.config.Config.default(env)
+    provide { http.Client.Stub(pushover(200)), groot.Conf.Of(move env, move config), std.Log.Null } {
+        server_started()
+        assert form() == "token=api-token&user=user-key&title=Server+started&message=Server+is+running+on+port+3000+in+production+mode&priority=0"
+    }
+}
+
+test "a refusal is a failure" {
+    provide { http.Client.Stub(pushover(400)), groot.testing.Conf.With(keys()), std.Log.Null } {
+        let r = try send(Notification { title: "t", message: "m" })
+        assert r == .Err(Failed { reason: "Pushover request failed with status 400" })
+    }
+    provide { http.Client.Stub(http.ClientStubConfig {}), groot.testing.Conf.With(keys()), std.Log.Null } {
+        let r = try send(Notification { title: "t", message: "m" })
+        let .Err(Failed { reason }) = r else { assert false; return }
+        assert reason.contains("Pushover request failed") && !reason.contains("api-token")
+    }
+}

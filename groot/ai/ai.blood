@@ -1,0 +1,314 @@
+/// Ask a language model for text, or for a value of a type you name:
+///
+/// ```
+/// let french = groot.ai.text(prompt: "Translate 'hello world' to French.")?
+/// let person = groot.ai.object<Person>(prompt: "John Doe is 30.")?
+/// ```
+///
+/// A model is named `provider/model`, as `DEFAULT_MODEL` holds it. Calls block until the answer
+/// is there, which is fine in a handler or a job. Provide [[groot.ai.Ai.Live]] in an app and
+/// [[groot.ai.Ai.Script]] in a test.
+namespace groot.ai
+
+/// Used when `DEFAULT_MODEL` is unset.
+pub const DEFAULT_MODEL: str = "anthropic/claude-sonnet-5-5"
+
+/// The provider that answers. Call the functions below instead: they build and check a [[Call]].
+pub service Ai {
+    /// `provider/model` for a request that names none.
+    fn default_model() -> str
+    fn generate(call: Call) -> Reply fails { Error }
+    /// Calls `on_text` with each piece of text as it arrives, until it returns `false`.
+    fn stream(call: Call, on_text: |str| -> bool) -> Reply fails { Error }
+    fn embed(call: EmbedCall) -> Vec<Vec<f64>> fails { Error }
+}
+
+/// What to ask. Give `prompt`, or `messages` for a conversation or attachments.
+pub struct Ask {
+    pub prompt: str = "",
+    pub messages: Vec<Message> = [],
+    /// Instructions for the model. `System` messages are added to them.
+    pub system: str = "",
+    /// `provider/model`. Empty: `DEFAULT_MODEL`.
+    pub model: str = "",
+    /// The most tokens to write. 0: the provider's own limit (16,000 for Anthropic).
+    pub max_tokens: u64 = 0,
+    /// Newer Claude and OpenAI models refuse it.
+    pub temperature: Option<f64> = .None,
+    pub reasoning: Option<Effort> = .None,
+    /// For [[object]]: what the value is called and what it is for.
+    pub name: str = "extract_data",
+    pub description: str = "Extract structured data from the provided input",
+    /// Another address or key than the provider's own.
+    pub endpoint: Endpoint = Endpoint {},
+    /// The longest one attempt may take.
+    pub timeout_ms: u64 = 300_000,
+    /// How often to try when the provider is busy or can't be reached. 1: once.
+    pub attempts: u64 = 3,
+}
+
+/// Where to send a request, when it isn't the provider's own API.
+@derive(Eq, Show)
+pub struct Endpoint {
+    /// An OpenAI-compatible API such as `https://gateway.example.com/v1`; for `anthropic`, one that
+    /// speaks the Messages API. The provider's name is then only a label, and its key is not sent.
+    pub base_url: str = "",
+    /// Used instead of the provider's variable.
+    pub api_key: str = "",
+    /// Sent with every request: a gateway's own sign-in header.
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// How hard the model should think.
+@derive(Copy, Eq, Ord, Show)
+pub enum Effort { Minimal, Low, Medium, High, Xhigh, Max }
+
+/// Reads `low`, `high` and so on, for an effort kept in a setting.
+pub fn Effort.parse(text: str) -> Option<Effort> {
+    match text {
+        "minimal" => .Some(.Minimal),
+        "low" => .Some(.Low),
+        "medium" => .Some(.Medium),
+        "high" => .Some(.High),
+        "xhigh" => .Some(.Xhigh),
+        "max" => .Some(.Max),
+        _ => .None,
+    }
+}
+
+/// The name providers use.
+pub fn Effort.name(e: Effort) -> str {
+    match e { .Minimal => "minimal", .Low => "low", .Medium => "medium", .High => "high", .Xhigh => "xhigh", .Max => "max" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Role { System, User, Assistant }
+
+/// One turn of a conversation.
+@derive(Eq, Show)
+pub struct Message { pub role: Role, pub parts: Vec<Part> }
+
+/// A piece of a message. [[capabilities]] says which attachments a model takes.
+@derive(Eq, Show)
+pub enum Part {
+    Text { text: str },
+    Image { data: Vec<u8>, mime: str = "image/png" },
+    /// A document. PDF works everywhere documents do.
+    File { data: Vec<u8>, mime: str },
+}
+
+pub fn Message.system(text: str) -> Message { Message { role: .System, parts: [.Text { text: text.clone() }] } }
+pub fn Message.user(text: str) -> Message { Message { role: .User, parts: [.Text { text: text.clone() }] } }
+pub fn Message.assistant(text: str) -> Message { Message { role: .Assistant, parts: [.Text { text: text.clone() }] } }
+/// A user message with attachments.
+pub fn Message.with(move parts: Vec<Part>) -> Message { Message { role: .User, parts } }
+
+/// The text of a message, without its attachments.
+pub fn Message.text(m: Message) -> str {
+    let out = ""
+    for p in m.parts { if p is .Text { text } { out.push(text) } }
+    out
+}
+
+/// A checked request, as a provider gets it.
+@derive(Eq, Show)
+pub struct Call {
+    pub provider: str,
+    pub model: str,
+    pub system: str,
+    /// `User` and `Assistant` only.
+    pub messages: Vec<Message>,
+    pub max_tokens: u64,
+    pub temperature: Option<f64>,
+    pub reasoning: Option<Effort>,
+    pub output: Option<Output>,
+    pub endpoint: Endpoint,
+    pub timeout_ms: u64,
+    pub attempts: u64,
+}
+
+/// The JSON Schema an answer must follow.
+@derive(Eq, Show)
+pub struct Output { pub name: str, pub description: str, pub schema: str }
+
+/// Why the model stopped.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    Done,
+    /// It reached `max_tokens`, so the answer is cut off.
+    Length,
+    ToolUse,
+    /// The caller stopped the stream.
+    Aborted,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Usage { pub input_tokens: u64 = 0, pub output_tokens: u64 = 0 }
+
+/// `arguments` is JSON text, `""` when the model wrote something else.
+@derive(Eq, Show)
+pub struct ToolCall { pub id: str, pub name: str, pub arguments: str }
+
+/// A model's answer.
+@derive(Eq, Show)
+pub struct Reply {
+    pub text: str = "",
+    pub thinking: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+    pub stop: Stop = .Done,
+    pub usage: Usage = Usage {},
+    /// The model that answered, as the provider names it.
+    pub model: str = "",
+}
+
+/// Why there is no answer. [[Error.message]] may quote the provider; no key is ever added to it.
+@derive(Eq)
+pub enum Error {
+    /// The request or the settings are wrong; nothing was sent.
+    Usage { message: str },
+    /// The provider answered with an error status.
+    Api { provider: str, status: u16, message: str },
+    /// The provider couldn't be reached, or took too long.
+    Network { provider: str, message: str },
+    /// The model declined.
+    Refused { message: str },
+    /// The provider gave up halfway, or its answer isn't what was asked for.
+    Failed { message: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Usage { message } => "ai: $message",
+        .Api { provider, status, message } => "$provider: $status $message",
+        .Network { provider, message } => "$provider: $message",
+        .Refused { message } => if message.is_empty() { "AI request refused" } else { "AI request refused: $message" },
+        .Failed { message } => message.clone(),
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut out: str) { out.push(x.message()) }
+}
+
+/// The answer's text.
+pub fn text(ask: Ask) -> str needs { Ai } fails { Error } { complete(ask)?.text }
+
+/// The whole answer, with its token counts.
+pub fn complete(ask: Ask) -> Reply needs { Ai } fails { Error } { Ai.generate(build(ask, .None)?)? }
+
+/// Calls `on_text` with each piece of text as it arrives, and returns the whole answer. Return
+/// `false` to stop early, for example when the reader has left.
+pub fn stream(ask: Ask, on_text: |str| -> bool) -> Reply needs { Ai } fails { Error } {
+    Ai.stream(build(ask, .None)?, |piece: str| -> bool { on_text(piece) })?
+}
+
+/// Asks for a `T`. Derive `std.Json` and `std.JsonSchema` on it: the doc comments of its fields
+/// tell the model what to write in them. The answer is checked against the schema first.
+pub fn object<T: std.Json + std.JsonSchema>(ask: Ask) -> T needs { Ai } fails { Error } {
+    let found = json(ask, std.JsonSchema.json_schema<T>().encode())?
+    std.json.decode<T>(found) catch { e => fail Error.Failed { message: "AI output failed schema validation: ${e.format()}" } }
+}
+
+/// [[object]] for a JSON Schema known only at run time. Returns the checked JSON text.
+pub fn json(ask: Ask, schema: str) -> str needs { Ai } fails { Error } {
+    let doc = std.json.Doc.parse(schema) catch { e => fail Error.Usage { message: "the schema is not JSON: ${e.format()}" } }
+    let kind = if doc.root().get("type") is .Some(t) { t.as_str() ?? "unknown" } else { "unknown" }
+    if kind != "object" { fail Error.Usage { message: "an answer must be an object, so its schema can't be: $kind. Put it in a field" } }
+
+    let call = build(ask, .Some(Output { name: ask.name.clone(), description: ask.description.clone(), schema: schema.clone() }))?
+    let reply = Ai.generate(call)?
+    let found = structured(reply, ask.name) ?? {
+        if reply.stop is .Length { fail Error.Failed { message: "AI output was cut off: raise max_tokens" } }
+        fail Error.Failed { message: "AI did not return structured output. The model may not support tool calling or JSON output, or the prompt did not trigger structured output." }
+    }
+    let answer = std.json.Doc.parse(found) catch { _ => fail Error.Failed { message: "AI output is not JSON" } }
+    let problems: Vec<str> = []
+    check(doc.root(), answer.root(), "", mut problems)
+    if !problems.is_empty() { fail Error.Failed { message: "AI output failed schema validation: ${std.text.join(problems, "; ")}" } }
+    found
+}
+
+/// The arguments of the tool call named `name`, else of the first one, else the text if it is JSON.
+priv fn structured(r: Reply, name: str) -> Option<str> {
+    for t in r.tool_calls { if t.name == name { return given(t.arguments) } }
+    if !r.tool_calls.is_empty() { return given(r.tool_calls[0].arguments) }
+    let t = std.text.trim(r.text)
+    t = std.text.strip_prefix(t, "```json") ?? t
+    t = std.text.trim(std.text.strip_suffix(t, "```") ?? t)
+    if (try std.json.Doc.parse(t)) is .Ok(_) { .Some(t) } else { .None }
+}
+
+priv fn given(arguments: str) -> Option<str> { if arguments.is_empty() { .None } else { .Some(arguments.clone()) } }
+
+/// What to embed with.
+pub struct Embedding {
+    pub model: str = "text-embedding-3-small",
+    /// Empty: the provider of `DEFAULT_MODEL`, or OpenAI when that is Anthropic, which has none.
+    pub provider: str = "",
+    pub endpoint: Endpoint = Endpoint {},
+    pub timeout_ms: u64 = 60_000,
+    pub attempts: u64 = 3,
+}
+
+@derive(Eq, Show)
+pub struct EmbedCall {
+    pub provider: str,
+    pub model: str,
+    pub texts: Vec<str>,
+    pub endpoint: Endpoint,
+    pub timeout_ms: u64,
+    pub attempts: u64,
+}
+
+/// One vector per text, in the same order.
+pub fn embed(texts: Vec<str>, with: Embedding = Embedding {}) -> Vec<Vec<f64>> needs { Ai } fails { Error } {
+    if texts.is_empty() { return [] }
+    let provider = if with.provider.is_empty() { split_model(Ai.default_model())?.0 } else { with.provider.clone() }
+    let out = Ai.embed(EmbedCall {
+        provider, model: with.model.clone(), texts: texts.clone(), endpoint: with.endpoint.clone(),
+        timeout_ms: with.timeout_ms, attempts: with.attempts,
+    })?
+    if out.len() != texts.len() { fail Error.Failed { message: "asked for ${texts.len()} embeddings and got ${out.len()}" } }
+    out
+}
+
+/// `provider/model` split at the first slash.
+priv fn split_model(name: str) -> (str, str) fails { Error } {
+    let slash = std.text.find(name, "/") ?? 0
+    if slash == 0 || slash + 1 == name.len() { fail Error.Usage { message: "model \"$name\" is not \"provider/model\"" } }
+    (name[0..slash].clone(), name[slash + 1..name.len()].clone())
+}
+
+priv fn build(ask: Ask, move output: Option<Output>) -> Call needs { Ai } fails { Error } {
+    let (provider, model) = split_model(if ask.model.is_empty() { Ai.default_model() } else { ask.model.clone() })?
+    let system: Vec<str> = []
+    if !ask.system.is_empty() { system.push(ask.system.clone()) }
+    else if output is .Some(o) { system.push(extraction_prompt(provider, o.name)) }
+
+    let messages: Vec<Message> = []
+    for m in ask.messages {
+        if m.role is .System { system.push(m.text()); continue }
+        for p in m.parts {
+            if p is .File { mime, .. } { if mime.is_empty() { fail Error.Usage { message: "a file needs a mime type" } } }
+        }
+        messages.push(m.clone())
+    }
+    if !ask.prompt.is_empty() { messages.push(Message.user(ask.prompt)) }
+    if messages.is_empty() { fail Error.Usage { message: "give a prompt or messages" } }
+
+    // The known providers get the effort as asked. A custom endpoint may refuse one it doesn't know.
+    let reasoning = if is_known(provider) && ask.endpoint.base_url.is_empty() { ask.reasoning } else {
+        match ask.reasoning { .Some(e) => clamp_effort(model, e), .None => Option<Effort>.None }
+    }
+    Call {
+        provider, model, system: std.text.join(system, "\n\n"), messages, max_tokens: ask.max_tokens,
+        temperature: ask.temperature, reasoning, output, endpoint: ask.endpoint.clone(),
+        timeout_ms: ask.timeout_ms, attempts: ask.attempts,
+    }
+}
+
+/// Claude answers in the schema's form directly; the others are made to call a tool.
+priv fn extraction_prompt(provider: str, name: str) -> str {
+    if provider == "anthropic" { return "You are a data extraction assistant. Answer only from the provided input." }
+    "You are a data extraction assistant. Always use the \"$name\" tool to return your response. Never respond with plain text."
+}

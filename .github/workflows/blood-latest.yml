@@ -1,0 +1,53 @@
+# Once a week, tries the newest Blood release on this code. It changes nothing: a failed run (GitHub
+# mails you about it) means an upgrade needs work, and its summary says which version was tried.
+name: Newest Blood
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Find the newest release
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          newest=$(gh api repos/anomalyco/blood/releases/latest --jq .tag_name)
+          pinned=$(sed -n 's/.*toolchain: *"\([^"]*\)".*/\1/p' workspace.blood)
+          echo "version=${newest#v}" >> "$GITHUB_OUTPUT"
+          echo "This project uses Blood $pinned; the newest release is ${newest#v}." >> "$GITHUB_STEP_SUMMARY"
+      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
+        with:
+          version: ${{ steps.newest.outputs.version }}
+          cache: "false"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      # Blood's own packages come from the compiler's release, so they move with it.
+      - name: Move to the newest release
+        env:
+          VERSION: ${{ steps.newest.outputs.version }}
+        run: |
+          sed -i "s/toolchain: *\"[^\"]*\"/toolchain: \"$VERSION\"/" workspace.blood
+          for package in */package.blood; do (cd "$(dirname "$package")" && blood pkg update); done
+      - run: make check
+      - run: make test
+      - run: make build
+      - if: failure()
+        run: echo "It doesn't work yet. Read that release's UPGRADE.md, then try \`blood rewrite --to $VERSION\`." >> "$GITHUB_STEP_SUMMARY"
+        env:
+          VERSION: ${{ steps.newest.outputs.version }}
