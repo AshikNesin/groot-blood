@@ -1,0 +1,179 @@
+/// Anthropic's Messages API.
+namespace groot.ai
+
+@derive(std.Json)
+priv struct ClaudeBody {
+    model: str,
+    max_tokens: u64,
+    messages: Vec<WireMessage>,
+    @std.Json(omit_empty: true) system: str = "",
+    @std.Json(omit_empty: true) temperature: Option<f64> = .None,
+    @std.Json(omit_empty: true) output_config: Option<OutputConfig> = .None,
+    @std.Json(omit_empty: true) stream: Option<bool> = .None,
+}
+
+/// `content` is JSON text: a string, or a list of parts in the provider's form.
+@derive(std.Json)
+priv struct WireMessage { role: str, @std.Json(raw: true) content: str }
+
+@derive(std.Json)
+priv struct OutputConfig {
+    @std.Json(omit_empty: true) effort: Option<str> = .None,
+    @std.Json(omit_empty: true) format: Option<OutputFormat> = .None,
+}
+
+@derive(std.Json)
+priv struct OutputFormat { @std.Json(rename: "type") kind: str, @std.Json(raw: true) schema: str }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ClaudePart { Text { text: str }, Image { source: Source }, Document { source: Source } }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Source { Base64 { media_type: str, data: str }, Text { media_type: str, data: str } }
+
+/// Claude needs a limit, so this is the one for a request that sets none.
+priv const CLAUDE_MAX_TOKENS: u64 = 16_000
+
+priv fn claude_body(call: Call, streaming: bool) -> str fails { Error } {
+    let config = OutputConfig {}
+    if call.reasoning is .Some(e) { config.effort = .Some(if e is .Minimal { "low" } else { e.name() }) }
+    if call.output is .Some(o) { config.format = .Some(OutputFormat { kind: "json_schema", schema: fit_schema(o.schema, true)? }) }
+    std.json.encode(ClaudeBody {
+        model: call.model.clone(),
+        max_tokens: if call.max_tokens == 0 { CLAUDE_MAX_TOKENS } else { call.max_tokens },
+        messages: call.messages.map { m => WireMessage { role: role_name(m.role), content: claude_content(m) } },
+        system: call.system.clone(),
+        temperature: call.temperature,
+        output_config: if config.effort is .None && config.format is .None { .None } else { .Some(config) },
+        stream: if streaming { .Some(true) } else { .None },
+    })
+}
+
+priv fn role_name(r: Role) -> str { match r { .System => "system", .User => "user", .Assistant => "assistant" } }
+
+/// The text of a message that is only text, as a JSON string.
+priv fn plain_content(m: Message) -> Option<str> {
+    if m.parts.len() != 1 { return .None }
+    if m.parts[0] is .Text { text } { .Some(std.json.encode(text)) } else { .None }
+}
+
+priv fn claude_content(m: Message) -> str {
+    if plain_content(m) is .Some(text) { return text }
+    let parts: Vec<ClaudePart> = m.parts.map { p => match p {
+        .Text { text } => ClaudePart.Text { text: text.clone() },
+        .Image { data, mime } => ClaudePart.Image { source: base64_source(data, mime) },
+        .File { data, mime } => if mime.starts_with("image/") {
+            ClaudePart.Image { source: base64_source(data, mime) }
+        } else if mime.starts_with("text/") {
+            ClaudePart.Document { source: Source.Text { media_type: "text/plain", data: std.text.from_utf8_lossy(data.view_of()) } }
+        } else {
+            ClaudePart.Document { source: base64_source(data, mime) }
+        },
+    } }
+    std.json.encode(parts)
+}
+
+priv fn base64_source(data: Vec<u8>, mime: str) -> Source { Source.Base64 { media_type: mime.clone(), data: base64(data) } }
+priv fn base64(data: Vec<u8>) -> str { std.enc.base64_str(data.view_of(), .Standard) }
+
+@derive(std.Json)
+priv struct ClaudeAnswer {
+    model: Option<str> = .None,
+    stop_reason: Option<str> = .None,
+    stop_details: Option<StopDetails> = .None,
+    content: Vec<ClaudeBlock>,
+    usage: Option<ClaudeUsage> = .None,
+}
+
+@derive(std.Json)
+priv struct StopDetails { explanation: Option<str> = .None }
+
+/// Every kind of block in one shape, so a kind that comes later is skipped and not an error.
+@derive(std.Json)
+priv struct ClaudeBlock {
+    @std.Json(rename: "type") kind: str,
+    text: Option<str> = .None,
+    thinking: Option<str> = .None,
+    id: Option<str> = .None,
+    name: Option<str> = .None,
+    @std.Json(raw: true, omit_empty: true) input: str = "",
+}
+
+@derive(std.Json)
+priv struct ClaudeUsage { input_tokens: Option<u64> = .None, output_tokens: Option<u64> = .None }
+
+priv fn read_claude(name: str, body: str) -> Reply fails { Error } {
+    let a = std.json.decode<ClaudeAnswer>(body) catch { e => fail unreadable(name, e.format()) }
+    let r = Reply { stop: claude_stop(own(a.stop_reason), a.stop_details)?, model: own(a.model) }
+    if a.usage is .Some(u) { r.usage = Usage { input_tokens: u.input_tokens ?? 0, output_tokens: u.output_tokens ?? 0 } }
+    for b in a.content {
+        match b.kind {
+            "text" => r.text.push(own(b.text)),
+            "thinking" => r.thinking.push(own(b.thinking)),
+            "tool_use" => r.tool_calls.push(ToolCall { id: own(b.id), name: own(b.name), arguments: b.input.clone() }),
+            _ => {},
+        }
+    }
+    r
+}
+
+priv fn claude_stop(reason: str, details: Option<StopDetails>) -> Stop fails { Error } {
+    match reason {
+        "max_tokens" | "model_context_window_exceeded" => .Length,
+        "tool_use" => .ToolUse,
+        "refusal" => fail Error.Refused { message: if details is .Some(d) { own(d.explanation) } else { "" } },
+        "schema_enforcement_failed" => fail Error.Failed { message: "the model's answer didn't follow the schema; asking again may work" },
+        _ => .Done,
+    }
+}
+
+@derive(std.Json)
+priv struct ClaudeEvent {
+    @std.Json(rename: "type") kind: str,
+    message: Option<ClaudeStart> = .None,
+    delta: Option<ClaudeDelta> = .None,
+    usage: Option<ClaudeUsage> = .None,
+    error: Option<Problem> = .None,
+}
+
+@derive(std.Json)
+priv struct ClaudeStart { model: Option<str> = .None, usage: Option<ClaudeUsage> = .None }
+
+@derive(std.Json)
+priv struct ClaudeDelta {
+    @std.Json(rename: "type") kind: Option<str> = .None,
+    text: Option<str> = .None,
+    thinking: Option<str> = .None,
+    stop_reason: Option<str> = .None,
+    stop_details: Option<StopDetails> = .None,
+}
+
+/// Takes one event in, and returns the text it brought.
+priv fn claude_event(name: str, mut p: Progress, data: str) -> str fails { Error } {
+    let e = std.json.decode<ClaudeEvent>(data) catch { bad => fail unreadable(name, bad.format()) }
+    match e.kind {
+        "message_start" => if e.message is .Some(m) {
+            p.reply.model = own(m.model)
+            if m.usage is .Some(u) { p.reply.usage.input_tokens = u.input_tokens ?? 0 }
+        },
+        "content_block_delta" => if e.delta is .Some(d) {
+            match own(d.kind) {
+                "text_delta" => return own(d.text),
+                "thinking_delta" => p.reply.thinking.push(own(d.thinking)),
+                _ => {},
+            }
+        },
+        "message_delta" => {
+            if e.usage is .Some(u) { p.reply.usage.output_tokens = u.output_tokens ?? 0 }
+            if e.delta is .Some(d) {
+                if d.stop_reason is .Some(reason) { p.stopped = true; p.reply.stop = claude_stop(reason, d.stop_details)? }
+            }
+        },
+        "message_stop" => { p.ended = true },
+        "error" => fail Error.Failed { message: "$name: ${words(e.error.clone() ?? Problem { message: "AI streaming error" })}" },
+        _ => {},
+    }
+    ""
+}

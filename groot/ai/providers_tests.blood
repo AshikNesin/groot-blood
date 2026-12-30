@@ -1,0 +1,394 @@
+/// Every provider's requests and answers, against recorded-format replies.
+namespace groot.ai
+
+priv const CLAUDE: str = "/v1/messages"
+priv const CHAT: str = "/v1/chat/completions"
+
+priv fn body_of(r: http.ClientRequest) -> str { if r.body is .Json { data } { data.clone() } else { "" } }
+priv fn header_of(r: http.ClientRequest, name: str) -> str { r.headers.get(name) ?? "" }
+priv fn first() -> http.ClientRequest needs { http.ClientStubCtrl } { http.ClientStubCtrl.requests()[0].clone() }
+priv fn last() -> http.ClientRequest needs { http.ClientStubCtrl } { let all = http.ClientStubCtrl.requests(); all[all.len() - 1].clone() }
+/// Replaces the answers.
+priv fn answer(path: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post(path, status, body)
+}
+priv fn failure(ask: Ask) -> str needs { Ai } { match (try complete(ask)) { .Ok(r) => "answered: ${r.text}", .Err(e) => e.message() } }
+priv fn stream_failure(ask: Ask) -> str needs { Ai } { match (try stream(ask) { _ => true }) { .Ok(r) => "answered: ${r.text}", .Err(e) => e.message() } }
+
+test "Claude: text" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "sk-ant-test")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            answer(CLAUDE, 200, r#"{"id":"msg_01","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"hm","signature":"s"},{"type":"text","text":"Bonjour ","citations":null},{"type":"text","text":"le monde"},{"type":"new_block","x":1}],"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"usage":{"input_tokens":12,"cache_read_input_tokens":0,"output_tokens":4,"service_tier":"standard"}}"#)
+            let r = complete(prompt: "Translate 'hello world' to French.", model: "anthropic/claude-opus-5-5", system: "Be brief.", reasoning: .Some(.High))?
+            assert r == Reply { text: "Bonjour le monde", thinking: "hm", usage: Usage { input_tokens: 12, output_tokens: 4 }, model: "claude-opus-5-5" }
+            let q = first()
+            assert q.url == "https://api.anthropic.com/v1/messages"
+            assert header_of(q, "x-api-key") == "sk-ant-test" && header_of(q, "anthropic-version") == "2023-06-01"
+            assert header_of(q, "Authorization") == ""
+            assert body_of(q) == r#"{"model":"claude-opus-5-5","max_tokens":16000,"messages":[{"role":"user","content":"Translate 'hello world' to French."}],"system":"Be brief.","output_config":{"effort":"high"}}"#
+
+            // DEFAULT_MODEL isn't set.
+            let _ = text(prompt: "hi", reasoning: .Some(.Minimal), max_tokens: 50, temperature: .Some(1.0))?
+            assert body_of(last()) == r#"{"model":"claude-sonnet-5-5","max_tokens":50,"messages":[{"role":"user","content":"hi"}],"temperature":1.0,"output_config":{"effort":"low"}}"#
+        }
+    }
+}
+
+test "Claude: a typed value" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "k")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            answer(CLAUDE, 200, r#"{"model":"m","stop_reason":"end_turn","content":[{"type":"text","text":"{\"name\":\"John Doe\",\"age\":30,\"occupation\":\"engineer\"}"}]}"#)
+            assert object<Person>(prompt: "John Doe is a 30-year-old engineer.")? == Person { name: "John Doe", age: 30, occupation: "engineer" }
+            let sent = body_of(first())
+            assert sent.contains(r#""output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"name":{"type":"string","description":"Full name"},"age":{"type":"integer"},"occupation":{"type":"string","default":""}},"required":["name","age"],"additionalProperties":false}}}"#)
+            // Forcing a tool is an error on current Claude models.
+            assert !sent.contains("tool")
+
+            answer(CLAUDE, 200, r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"{\"name\":\"John Doe\",\"age\":\"thirty\"}"}]}"#)
+            let .Err(e) = try object<Person>(prompt: "again") else { assert false; return }
+            assert e.message() == "AI output failed schema validation: age: expected integer, received string"
+
+            answer(CLAUDE, 200, r#"{"stop_reason":"schema_enforcement_failed","content":[{"type":"text","text":"{\"name\":\"John\",\"age\":1}"}]}"#)
+            assert (try object<Person>(prompt: "again")) is .Err(.Failed { .. })
+        }
+    }
+}
+
+test "Claude: attachments and a conversation" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "k")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            answer(CLAUDE, 200, r#"{"content":[{"type":"text","text":"ok"}]}"#)
+            let _ = complete(system: "First.", messages: [
+                Message.system("Summarize."),
+                Message.user("hello"),
+                Message.assistant("hi \"you\""),
+                Message.with([.Text { text: "Here:" }, .File { data: ['%', 'P', 'D', 'F'], mime: "application/pdf" }, .Image { data: [1, 2] }, .File { data: ['a'], mime: "text/csv" }]),
+            ])?
+            let sent = body_of(first())
+            assert sent.contains(r#""system":"First.\n\nSummarize.""#)
+            assert sent.contains(r#""messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi \"you\""},{"role":"user","content":[{"type":"text","text":"Here:"},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERg=="}},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQI="}},{"type":"document","source":{"type":"text","media_type":"text/plain","data":"a"}}]}]"#)
+        }
+    }
+}
+
+test "Claude: errors and refusals" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "sk-ant-secret")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            answer(CLAUDE, 401, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"},"request_id":"req_1"}"#)
+            assert failure(Ask { prompt: "hi" }) == "anthropic: 401 authentication_error: invalid x-api-key"
+            assert http.ClientStubCtrl.request_count() == 1
+            answer(CLAUDE, 200, r#"{"stop_reason":"refusal","content":[],"stop_details":{"type":"refusal","category":"cyber","explanation":"declined"}}"#)
+            assert failure(Ask { prompt: "hi" }) == "AI request refused: declined"
+            answer(CLAUDE, 200, r#"{"stop_reason":"refusal","content":[]}"#)
+            assert failure(Ask { prompt: "hi" }) == "AI request refused"
+            answer(CLAUDE, 200, r#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"Once"}]}"#)
+            assert complete(prompt: "hi")?.stop is .Length
+            answer(CLAUDE, 404, "  <html>no</html>\n")
+            assert failure(Ask { prompt: "hi" }) == "anthropic: 404 <html>no</html>"
+        }
+    }
+}
+
+test "Claude: a stream" {
+    let events = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-haiku-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Once \"}}\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"upön\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "k")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            // However the network cuts it, also in the middle of a character.
+            for size in [0u64, 1, 7, 100] {
+                http.ClientStubCtrl.set_chunk_size(size)
+                answer(CLAUDE, 200, events)
+                let pieces: Vec<str> = []
+                let r = stream(Ask { prompt: "Write a story" }) { p => pieces.push(p.clone()); true }?
+                assert r == Reply { text: "Once upön", usage: Usage { input_tokens: 5, output_tokens: 2 }, model: "claude-haiku-5-5" }
+                assert pieces == ["Once ", "upön"]
+            }
+            assert body_of(first()).ends_with(",\"stream\":true}")
+            let cut = stream(Ask { prompt: "x" }) { _ => false }?
+            assert cut.stop is .Aborted && cut.text == "Once "
+
+            answer(CLAUDE, 200, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")
+            assert stream_failure(Ask { prompt: "x" }) == "anthropic: overloaded_error: Overloaded"
+            answer(CLAUDE, 200, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Once\"}}\n\n")
+            assert stream_failure(Ask { prompt: "x" }) == "anthropic: the answer broke off"
+            answer(CLAUDE, 200, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"explanation\":\"no\"}}}\n\n")
+            assert stream_failure(Ask { prompt: "x" }) == "AI request refused: no"
+            answer(CLAUDE, 400, r#"{"error":{"type":"invalid_request_error","message":"bad"}}"#)
+            assert stream_failure(Ask { prompt: "x" }) == "anthropic: 400 invalid_request_error: bad"
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "OpenAI: text" {
+    provide { groot.testing.Conf.With([("OPENAI_API_KEY", "sk-openai"), ("DEFAULT_MODEL", "openai/gpt-5-mini")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            answer(CHAT, 200, r#"{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-5-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Bonjour","refusal":null,"annotations":[]},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}"#)
+            let r = complete(prompt: "hello", system: "Translate.", max_tokens: 50, temperature: .Some(0.2), reasoning: .Some(.Max))?
+            assert r == Reply { text: "Bonjour", usage: Usage { input_tokens: 9, output_tokens: 1 }, model: "gpt-5-mini" }
+            let q = first()
+            assert q.url == "https://api.openai.com/v1/chat/completions"
+            assert header_of(q, "Authorization") == "Bearer sk-openai" && header_of(q, "x-api-key") == ""
+            assert body_of(q) == r#"{"model":"gpt-5-mini","messages":[{"role":"system","content":"Translate."},{"role":"user","content":"hello"}],"max_completion_tokens":50,"temperature":0.2,"reasoning_effort":"max"}"#
+
+            let _ = complete(messages: [Message.with([.Text { text: "a" }, .Image { data: [1, 2], mime: "image/jpeg" }, .File { data: [1, 2], mime: "application/pdf" }])])?
+            assert body_of(last()).contains(r#""content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AQI="}},{"type":"file","file":{"filename":"document.pdf","file_data":"data:application/pdf;base64,AQI="}}]"#)
+        }
+    }
+}
+
+test "OpenAI-compatible: a typed value through a gateway" {
+    provide { groot.testing.Conf.With([("OPENAI_API_KEY", "must-not-leak")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            let gateway = Endpoint { base_url: "https://gw.example.com/v1/", headers: [("cf-aig-authorization", "Bearer gw")] }
+            answer(CHAT, 200, r#"{"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"extract-person","arguments":"{\"name\":\"Jane\",\"age\":28}"}}]}}]}"#)
+            let ask = Ask { prompt: "Jane is 28.", model: "gateway/kimi-k2.6", name: "extract-person", description: "A person", reasoning: .Some(.High), max_tokens: 9, endpoint: gateway.clone() }
+            assert object<Person>(ask)? == Person { name: "Jane", age: 28 }
+            let q = first()
+            assert q.url == "https://gw.example.com/v1/chat/completions"
+            assert header_of(q, "cf-aig-authorization") == "Bearer gw" && header_of(q, "Authorization") == ""
+            // kimi-k2 has no effort control, so none is sent.
+            assert body_of(q) == r#"{"model":"kimi-k2.6","messages":[{"role":"system","content":"You are a data extraction assistant. Always use the \"extract-person\" tool to return your response. Never respond with plain text."},{"role":"user","content":"Jane is 28."}],"max_tokens":9,"tools":[{"type":"function","function":{"name":"extract-person","description":"A person","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Full name"},"age":{"type":"integer"},"occupation":{"type":"string","default":""}},"required":["name","age"],"additionalProperties":false}}}],"tool_choice":{"type":"function","function":{"name":"extract-person"}}}"#
+
+            answer(CHAT, 200, r#"{"choices":[{"finish_reason":"stop","message":{"content":"I cannot."}}]}"#)
+            let .Err(e) = try object<Person>(ask) else { assert false; return }
+            assert e.message().starts_with("AI did not return structured output.")
+            // A known provider's own key stays home too when the address is another.
+            let _ = complete(prompt: "x", model: "openai/m", endpoint: gateway)?
+            assert header_of(last(), "Authorization") == ""
+            let _ = complete(prompt: "x", model: "openai/m", endpoint: Endpoint { base_url: "https://gw.example.com/v1", api_key: "mine" })?
+            assert header_of(last(), "Authorization") == "Bearer mine"
+        }
+    }
+}
+
+test "OpenAI: refusals, errors and odd answers" {
+    provide { groot.testing.Conf.With([("OPENAI_API_KEY", "k"), ("DEFAULT_MODEL", "openai/m")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            let cases: Vec<(str, str)> = [
+                (r#"{"choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"I can't help"}}]}"#, "AI request refused: I can't help"),
+                (r#"{"choices":[{"finish_reason":"content_filter","message":{"content":""}}]}"#, "AI request refused"),
+                (r#"{"choices":[]}"#, "openai: can't read the answer: it has no choices"),
+                ("{}", "openai: can't read the answer: it has no choices"),
+                (r#"{"error":{"message":"upstream is down","code":502}}"#, "openai: upstream is down"),
+                (r#"{"choices":[{"message":null,"finish_reason":null}],"usage":null,"model":null}"#, "answered: "),
+            ]
+            for c in cases { answer(CHAT, 200, c.0); assert failure(Ask { prompt: "x" }) == c.1 }
+            answer(CHAT, 200, r#"{"choices":[{"finish_reason":"length","message":{"content":"a","reasoning_content":"b","tool_calls":[{"id":"1","function":{"name":"f","arguments":"{oops"}},{}]}}]}"#)
+            let r = complete(prompt: "x")?
+            assert r.stop is .Length && r.text == "a" && r.thinking == "b"
+            assert r.tool_calls == [ToolCall { id: "1", name: "f", arguments: "" }, ToolCall { id: "", name: "", arguments: "" }]
+        }
+    }
+}
+
+test "OpenAI: a stream" {
+    let events = "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}],\"usage\":null}\n\n: a comment\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+    provide { groot.testing.Conf, http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            let ask = Ask { prompt: "hi", model: "local/m", endpoint: Endpoint { base_url: "http://127.0.0.1:1234/v1" } }
+            answer(CHAT, 200, events)
+            let pieces: Vec<str> = []
+            let r = stream(ask) { p => pieces.push(p.clone()); true }?
+            assert r == Reply { text: "Hello", stop: .Length, usage: Usage { input_tokens: 3, output_tokens: 2 }, model: "m" }
+            assert pieces == ["Hel", "lo"]
+            assert body_of(first()).ends_with(r#","stream":true,"stream_options":{"include_usage":true}}"#)
+
+            answer(CHAT, 200, "data: {\"error\":{\"message\":\"boom\"}}\n\n")
+            assert stream_failure(ask) == "local: boom"
+            answer(CHAT, 200, "data: {\"choices\":[{\"delta\":{\"refusal\":\"No\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"refusal\":\" way\"},\"finish_reason\":\"stop\"}]}\n\n")
+            assert stream_failure(ask) == "AI request refused: No way"
+            // Some servers leave out [DONE].
+            answer(CHAT, 200, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n")
+            assert stream_failure(ask) == "answered: a"
+        }
+    }
+}
+
+test "bytes that aren't an answer are an error, not a trap" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "k"), ("OPENAI_API_KEY", "k")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            let junk: Vec<str> = ["", "null", "[]", "{", "\"x\"", "\u{0}\u{1}", "<html>", r#"{"content":{}}"#, r#"{"choices":{}}"#, r#"{"content":[{}]}"#,
+                r#"{"content":[{"type":5}],"choices":[5]}"#, r#"{"content":[],"choices":[{}],"usage":{"input_tokens":-1,"prompt_tokens":-1}}"#,
+                r#"{"content":[],"choices":[{}],"usage":{"input_tokens":1e400,"prompt_tokens":99999999999999999999}}"#, std.text.repeat("[", 200_000), std.text.repeat("{\"a\":", 200_000)]
+            for (model, path) in [("anthropic/m", CLAUDE), ("openai/m", CHAT)] {
+                let ask = Ask { prompt: "x", model: model.clone() }
+                for text in junk {
+                    answer(path, 200, text)
+                    let said = failure(ask)
+                    assert said.contains("can't read the answer")
+                    answer(path, 200, "data: $text\n\n")
+                    assert !stream_failure(ask).starts_with("answered")
+                    answer(path, 400, text)
+                    assert failure(ask).contains(": 400")
+                    assert stream_failure(ask).contains(": 400")
+                }
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on_bytes(.Post, .Any, 200, [0xff, 0xfe, 0x80])
+                assert failure(ask).contains("not UTF-8")
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.on_bytes(.Post, .Any, 400, [0xff, 0xfe, 0x80])
+                assert failure(ask).contains(": 400")
+                // A long error is cut between two characters.
+                answer(path, 400, std.text.repeat("€", 30_000))
+                assert failure(ask).len() < 2_100
+            }
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "each provider has its address and its key" {
+    let cases: Vec<(str, str, str)> = [
+        ("openrouter/google/gemini-3-flash", "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1/chat/completions"),
+        ("groq/llama", "GROQ_API_KEY", "https://api.groq.com/openai/v1/chat/completions"),
+        ("xai/grok", "XAI_API_KEY", "https://api.x.ai/v1/chat/completions"),
+        ("mistral/large", "MISTRAL_API_KEY", "https://api.mistral.ai/v1/chat/completions"),
+        ("deepseek/chat", "DEEPSEEK_API_KEY", "https://api.deepseek.com/v1/chat/completions"),
+    ]
+    for c in cases {
+        provide { groot.testing.Conf.With([(c.1.clone(), "key-of-this-one"), ("OPENAI_API_KEY", "other")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+            provide { Ai.Live } {
+                http.ClientStubCtrl.on(.Post, .Any, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#)
+                assert text(prompt: "x", model: c.0.clone(), max_tokens: 5)? == "ok"
+                let q = first()
+                assert q.url == c.2 && header_of(q, "Authorization") == "Bearer key-of-this-one"
+                assert body_of(q).contains("\"max_tokens\":5")
+                if c.0.starts_with("openrouter") { assert body_of(q).contains("\"model\":\"google/gemini-3-flash\"") }
+            }
+        }
+    }
+}
+
+test "Cloudflare's gateway" {
+    let model = "cloudflare-ai-gateway/anthropic/claude-sonnet-5-5"
+    provide { groot.testing.Conf.With([("CLOUDFLARE_API_KEY", "cf"), ("CLOUDFLARE_ACCOUNT_ID", "acc"), ("CLOUDFLARE_GATEWAY_ID", "gw")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            http.ClientStubCtrl.on(.Post, .Any, 200, r#"{"choices":[{"message":{"content":"ok"}}]}"#)
+            assert text(prompt: "x", model: model.clone())? == "ok"
+            let q = first()
+            assert q.url == "https://gateway.ai.cloudflare.com/v1/acc/gw/compat/chat/completions"
+            assert header_of(q, "cf-aig-authorization") == "Bearer cf" && header_of(q, "Authorization") == ""
+            assert body_of(q).contains("\"model\":\"anthropic/claude-sonnet-5-5\"")
+        }
+    }
+    provide { groot.testing.Conf, http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } { assert failure(Ask { prompt: "x", model }) == "ai: cloudflare-ai-gateway needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_GATEWAY_ID" }
+    }
+}
+
+test "settings that are wrong send nothing" {
+    provide { groot.testing.Conf.With([("OPENAI_API_KEY", "two\r\nlines")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            assert failure(Ask { prompt: "x" }) == "ai: ANTHROPIC_API_KEY is not set"
+            assert failure(Ask { prompt: "x", model: "acme/m1" }) == "ai: unknown provider \"acme\"; set endpoint.base_url to use a custom OpenAI-compatible endpoint"
+            assert failure(Ask { prompt: "x", model: "openai/m" }) == "ai: the Authorization header for openai holds a character a header can't"
+            assert failure(Ask { prompt: "x", model: "acme/m1", endpoint: Endpoint { base_url: "not a url" } }).starts_with("acme: ")
+        }
+    }
+}
+
+test "a busy provider is asked again, a wrong request is not" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "k")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            for status in [408u16, 429, 500, 502, 503, 504, 529] {
+                http.ClientStubCtrl.clear_requests()
+                answer(CLAUDE, status, r#"{"error":{"type":"overloaded_error","message":"Overloaded"}}"#)
+                let started = std.sys.Clock.now()
+                assert failure(Ask { prompt: "x" }) == "anthropic: $status overloaded_error: Overloaded"
+                assert http.ClientStubCtrl.request_count() == 3
+                let waited = (std.sys.Clock.now() - started) / 1_000_000
+                assert waited >= 1_500 && waited <= 2_250
+                assert stream_failure(Ask { prompt: "x", attempts: 2 }).contains("Overloaded")
+                assert http.ClientStubCtrl.request_count() == 5
+                assert failure(Ask { prompt: "x", attempts: 0 }).contains("Overloaded")
+                assert http.ClientStubCtrl.request_count() == 6
+            }
+            for status in [400u16, 401, 403, 404, 413, 501] {
+                http.ClientStubCtrl.clear_requests()
+                answer(CLAUDE, status, "{}")
+                let _ = failure(Ask { prompt: "x" })
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "Retry-After is followed, unless it is too long" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "k")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            for (after, requests, least) in [("7", 2u64, 7_000u64), ("3600", 1, 0), ("99999999999999999999", 2, 500), ("soon", 2, 500)] {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.clear_requests()
+                let headers = http.ClientHeaders.new()
+                headers.set("Retry-After", after)?
+                http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 429, move headers, []))
+                let started = std.sys.Clock.now()
+                assert failure(Ask { prompt: "x", attempts: 2 }) == "anthropic: 429 "
+                assert http.ClientStubCtrl.request_count() == requests
+                assert (std.sys.Clock.now() - started) / 1_000_000 >= least
+            }
+        }
+    }
+}
+
+test "a request that never arrived is sent again, one that timed out is not" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "sk-secret")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            let cases: Vec<(http.RequestError, u64)> = [
+                (.Connect { detail: "refused" }, 3), (.Dns { host: "x", detail: "none" }, 3), (.Timeout { phase: .Connect }, 3),
+                (.Timeout { phase: .Header }, 1), (.Timeout { phase: .Total }, 1), (.PrivateAddress { host: "x", addr: "10.0.0.1" }, 1),
+            ]
+            for c in cases {
+                http.ClientStubCtrl.clear_routes()
+                http.ClientStubCtrl.clear_requests()
+                http.ClientStubCtrl.on_error(.Post, .Any, c.0.clone())
+                let said = failure(Ask { prompt: "x" })
+                assert said.starts_with("anthropic: ") && !said.contains("sk-secret")
+                assert http.ClientStubCtrl.request_count() == c.1
+                assert stream_failure(Ask { prompt: "x" }).starts_with("anthropic: ")
+                assert http.ClientStubCtrl.request_count() == c.1 * 2
+            }
+        }
+    }
+}
+
+/// Sends the first `count` requests to `/busy`.
+priv layer Flaky(count: u64): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if http.ClientStubCtrl.request_count() < count { http.Client.open(http.ClientRequest { url: "http://stub/busy", ..req.clone() })? } else { http.Client.open(req)? }
+    }
+    ..
+}
+
+test "a provider that recovers answers" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "k")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/busy", 529, "{}")
+        http.ClientStubCtrl.on_post(CLAUDE, 200, r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"back"}]}"#)
+        provide { Flaky(2) } { provide { Ai.Live } { assert text(prompt: "x")? == "back" } }
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "embeddings" {
+    provide { groot.testing.Conf.With([("ANTHROPIC_API_KEY", "sk-ant"), ("OPENAI_API_KEY", "sk-openai")]), http.Client.Stub(.empty()), std.sys.Clock.Test } {
+        provide { Ai.Live } {
+            http.ClientStubCtrl.on(.Post, .Any, 200, r#"{"object":"list","data":[{"index":1,"embedding":[0.3]},{"index":0,"embedding":[0.1,-2]}],"model":"e","usage":{"prompt_tokens":2}}"#)
+            assert embed(["one", "two"], Embedding { model: "embed-1", provider: "local", endpoint: Endpoint { base_url: "http://x/v1", api_key: "k" } })? == [[0.1, -2.0], [0.3]]
+            assert first().url == "http://x/v1/embeddings" && header_of(first(), "Authorization") == "Bearer k"
+            assert body_of(first()) == r#"{"model":"embed-1","input":["one","two"]}"#
+            // Anthropic has none, so OpenAI answers, with OpenAI's key.
+            let _ = embed(["one", "two"])?
+            assert last().url == "https://api.openai.com/v1/embeddings" && header_of(last(), "Authorization") == "Bearer sk-openai"
+            assert header_of(last(), "x-api-key") == ""
+            assert embed([])?.is_empty()
+            assert http.ClientStubCtrl.request_count() == 2
+            let short = try embed(["one", "two", "three"])
+            assert short is .Err(.Failed { .. })
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on(.Post, .Any, 200, r#"{"data":[{"index":18446744073709551615,"embedding":[1]}]}"#)
+            assert (try embed(["one"])) is .Err(.Failed { .. })
+        }
+    }
+}

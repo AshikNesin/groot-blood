@@ -1,0 +1,120 @@
+namespace groot.ai
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+priv struct Person {
+    /// Full name
+    name: str,
+    age: i64,
+    occupation: str = "",
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+priv struct Invoice { lines: Vec<Line>, paid: Paid, year: u16 = 2026, note: Option<str> = .None }
+@derive(std.Json, std.JsonSchema, Eq, Show)
+priv struct Line { amount: f64 }
+@derive(std.Json, std.JsonSchema, Eq, Show)
+priv enum Paid { No, Yes }
+
+test "a scripted answer runs through the whole path" {
+    provide { Ai.Script([
+        .Ok(Reply.of(Person { name: "Jane", age: 28 })),
+        .Ok(Reply { tool_calls: [ToolCall { id: "1", name: "other", arguments: "{}" }, ToolCall { id: "2", name: "extract_data", arguments: r#"{"name":"Jo","age":3}"# }], stop: .ToolUse }),
+        .Ok(Reply.say("ping")),
+        .Err(Error.Failed { message: "provider exploded" }),
+        .Ok(Reply.say("Hello big world")),
+        .Ok(Reply.say("Hello big world")),
+    ]) } {
+        assert object<Person>(prompt: "Jane is 28.")? == Person { name: "Jane", age: 28 }
+        assert object<Person>(prompt: "Jo is 3.")?.name == "Jo"
+        assert text(prompt: "say ping", reasoning: .Some(.Max))? == "ping"
+        let r = try text(prompt: "x")
+        let .Err(e) = r else { assert false; return }
+        assert e.message() == "provider exploded"
+
+        let pieces: Vec<str> = []
+        assert stream(Ask { prompt: "s" }) { p => pieces.push(p.clone()); true }?.text == "Hello big world"
+        assert pieces == ["Hello ", "big ", "world"]
+        let cut = stream(Ask { prompt: "s" }) { _ => false }?
+        assert cut.stop is .Aborted && cut.text == "Hello "
+        assert Script.left() == 0
+        let none = try text(prompt: "none left")
+        assert none is .Err(.Failed { .. })
+        Script.then(.Ok(Reply.say("more")))
+        assert text(prompt: "again")? == "more"
+
+        let calls = Script.calls()
+        assert calls.len() == 8
+        assert calls[0].output is .Some(_) && calls[0].messages[0].text() == "Jane is 28."
+        assert calls[0].provider == "test" && calls[0].model == "model"
+        // "test" isn't a known provider, so the effort is lowered to what most models take.
+        assert calls[2].output is .None && calls[2].reasoning == .Some(.High)
+        assert embed(["one", "three"])? == [[3.0], [5.0]]
+    }
+}
+
+priv fn misfit(answer: str) -> str {
+    provide { Ai.Script([.Ok(Reply.say(answer))]) } {
+        match (try object<Invoice>(prompt: "x")) { .Ok(_) => "", .Err(e) => e.message() }
+    }
+}
+
+test "answers that don't fit the type say where" {
+    assert misfit(r#"{"lines":[{"amount":1},{"amount":2.5}],"paid":"Yes"}"#) == ""
+    assert misfit("```json\n{\"lines\":[],\"paid\":\"No\",\"note\":null}\n```") == ""
+    let cases: Vec<(str, str)> = [
+        (r#"{"lines":[{"amount":"1"}],"paid":"Yes"}"#, "lines[0].amount: expected number, received string"),
+        (r#"{"paid":"Yes"}"#, "lines: required"),
+        (r#"{"lines":[],"paid":"Maybe"}"#, r#"paid: "Maybe" is not one of ["No","Yes"]"#),
+        (r#"{"lines":[],"paid":"No","year":70000}"#, "year: must be at most 65535"),
+        (r#"{"lines":[],"paid":"No","year":-1}"#, "year: must be at least 0"),
+        (r#"{"lines":[],"paid":"No","year":1.5}"#, "year: expected integer, received number"),
+        (r#"{"lines":[],"paid":"No","note":5}"#, "note: expected string or null, received number"),
+        (r#"{"lines":{}}"#, "paid: required; lines: expected array, received object"),
+        ("[1]", "expected object, received array"),
+    ]
+    for c in cases { assert misfit(c.0) == "AI output failed schema validation: ${c.1}" }
+    for bad in ["", "I cannot.", "{", "{\"lines\":", "\u{0}", std.text.repeat("[", 100_000), "```json", "```json```"] {
+        assert misfit(bad).starts_with("AI did not return structured output.")
+    }
+}
+
+test "tool arguments that aren't JSON are no answer" {
+    provide { Ai.Script([.Ok(Reply { tool_calls: [ToolCall { id: "", name: "extract_data", arguments: "" }] }), .Ok(Reply { text: "{\"na", stop: .Length })]) } {
+        let r = try object<Person>(prompt: "x")
+        assert r is .Err(.Failed { .. })
+        let .Err(e) = try object<Person>(prompt: "x") else { assert false; return }
+        assert e.message() == "AI output was cut off: raise max_tokens"
+    }
+}
+
+test "what a request must have" {
+    provide { Ai.Script([]) } {
+        let cases: Vec<(Ask, str)> = [
+            (Ask { prompt: "x", model: "claude-opus-5-5" }, "ai: model \"claude-opus-5-5\" is not \"provider/model\""),
+            (Ask { prompt: "x", model: "/m" }, "ai: model \"/m\" is not \"provider/model\""),
+            (Ask { prompt: "x", model: "openai/" }, "ai: model \"openai/\" is not \"provider/model\""),
+            (Ask {}, "ai: give a prompt or messages"),
+            (Ask { messages: [Message.system("only this")] }, "ai: give a prompt or messages"),
+            (Ask { messages: [Message.with([.File { data: [1], mime: "" }])] }, "ai: a file needs a mime type"),
+        ]
+        for c in cases {
+            let .Err(e) = try complete(c.0) else { assert false; return }
+            assert e.message() == c.1
+        }
+        let .Err(e) = try json(Ask { prompt: "x" }, r#"{"type":"array"}"#) else { assert false; return }
+        assert e.message().contains("an answer must be an object, so its schema can't be: array")
+        assert (try json(Ask { prompt: "x" }, "{")) is .Err(.Usage { .. })
+        assert Script.calls().is_empty()
+    }
+}
+
+test "a schema fitted to Claude and to the others" {
+    let schema = std.JsonSchema.json_schema<Invoice>().encode()
+    let chat = fit_schema(schema, false)?
+    assert chat.contains(r#""maximum":65535"#) && chat.ends_with(r#""additionalProperties":false}"#)
+    let claude = fit_schema(schema, true)?
+    assert claude == r#"{"type":"object","properties":{"lines":{"type":"array","items":{"type":"object","properties":{"amount":{"type":"number"}},"required":["amount"],"additionalProperties":false}},"paid":{"type":"string","enum":["No","Yes"]},"year":{"type":"integer","default":2026},"note":{"type":["string","null"]}},"required":["lines","paid"],"additionalProperties":false}"#
+    assert fit_schema(r#"{"type":"object","properties":{"minimum":{"oneOf":[{"const":1}]}}}"#, true)? == r#"{"type":"object","properties":{"minimum":{"anyOf":[{"const":1}]}},"additionalProperties":false}"#
+    assert (try fit_schema(r#"{"type":"object","additionalProperties":{"type":"string"}}"#, true)) is .Err(.Usage { .. })
+    assert fit_schema(r#"{"type":"object","additionalProperties":{"type":"string"}}"#, false)? == r#"{"type":"object","additionalProperties":{"type":"string"}}"#
+}

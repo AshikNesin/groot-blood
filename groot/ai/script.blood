@@ -1,0 +1,69 @@
+/// For tests: answers you wrote, given in order, without a network. Everything else is real: the
+/// request is built and checked, and [[groot.ai.object]] checks the answer against the schema.
+///
+/// ```
+/// provide { groot.ai.Ai.Script([.Ok(groot.ai.Reply.of(Person { name: "Jane", age: 28 }))]) } {
+///     assert extract_person("Jane is 28.")?.age == 28
+///     assert groot.ai.Script.calls()[0].messages[0].text() == "Jane is 28."
+/// }
+/// ```
+namespace groot.ai
+
+/// What the test may ask of [[Ai.Script]].
+pub service Script {
+    /// The requests so far.
+    fn calls() -> Vec<Call>
+    /// How many answers are left.
+    fn left() -> u64
+    /// Adds an answer after the others.
+    fn then(reply: Result<Reply, Error>)
+}
+
+priv struct Scripted { replies: Vec<Result<Reply, Error>>, at: u64 = 0, calls: Vec<Call> = [] }
+
+priv fn scripted(move replies: Vec<Result<Reply, Error>>) -> std.sync.Mutex<Scripted> { std.sync.Mutex.new(Scripted { replies }) }
+priv fn drop_scripted(move s: std.sync.Mutex<Scripted>) { let _ = std.sync.Mutex.into_inner(move s) }
+
+pub layer Ai.Script(move replies: Vec<Result<Reply, Error>>): Ai, Script {
+    let state: std.sync.Mutex<Scripted> = scripted(move replies)
+    defer drop_scripted(move state)
+
+    fn default_model() -> str { "test/model" }
+    fn generate(call: Call) -> Reply fails { Error } { state.with { mut s => next(mut s, call)? } }
+    /// Gives the text a word at a time.
+    fn stream(call: Call, on_text: |str| -> bool) -> Reply fails { Error } {
+        let r = state.with { mut s => next(mut s, call)? }
+        let sent = ""
+        for piece in words_of(r.text) {
+            sent.push(piece)
+            if !on_text(piece) { return Reply { text: sent, stop: .Aborted, ..r } }
+        }
+        r
+    }
+    /// The length of each text, so equal texts get equal vectors.
+    fn embed(call: EmbedCall) -> Vec<Vec<f64>> fails { Error } { call.texts.map { t => [t.len().to_f64()] } }
+
+    fn calls() -> Vec<Call> { state.with { mut s => s.calls.clone() } }
+    fn left() -> u64 { state.with { mut s => s.replies.len() - s.at } }
+    fn then(reply: Result<Reply, Error>) { state.with { mut s => s.replies.push(reply.clone()) } }
+}
+
+priv fn next(mut s: Scripted, call: Call) -> Reply fails { Error } {
+    s.calls.push(call.clone())
+    if s.at >= s.replies.len() { fail Error.Failed { message: "groot.ai.Ai.Script: no answer left" } }
+    s.at += 1
+    match s.replies[s.at - 1] { .Ok(r) => r.clone(), .Err(e) => fail e.clone() }
+}
+
+priv fn words_of(text: str) -> Vec<str> {
+    let parts = std.text.split(text, " ")
+    let out: Vec<str> = []
+    for i in 0..parts.len() { out.push(if i + 1 < parts.len() { "${parts[i]} " } else { parts[i].clone() }) }
+    out
+}
+
+/// An answer that is text.
+pub fn Reply.say(text: str) -> Reply { Reply { text: text.clone() } }
+
+/// The answer to an [[object]] request: `value` as JSON.
+pub fn Reply.of<T: std.Json>(value: T) -> Reply { Reply { text: std.json.encode(value) } }

@@ -1,0 +1,161 @@
+/// OpenAI's chat completions, which every other provider copies.
+namespace groot.ai
+
+@derive(std.Json)
+priv struct ChatBody {
+    model: str,
+    messages: Vec<WireMessage>,
+    @std.Json(omit_empty: true) max_completion_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true) max_tokens: Option<u64> = .None,
+    @std.Json(omit_empty: true) temperature: Option<f64> = .None,
+    @std.Json(omit_empty: true) reasoning_effort: Option<str> = .None,
+    @std.Json(omit_empty: true) tools: Vec<ChatTool> = [],
+    @std.Json(omit_empty: true) tool_choice: Option<ChatChoice> = .None,
+    @std.Json(omit_empty: true) stream: Option<bool> = .None,
+    @std.Json(omit_empty: true) stream_options: Option<StreamOptions> = .None,
+}
+
+@derive(std.Json)
+priv struct StreamOptions { include_usage: bool }
+
+@derive(std.Json)
+priv struct ChatTool { @std.Json(rename: "type") kind: str, function: ChatFunction }
+@derive(std.Json)
+priv struct ChatFunction { name: str, description: str, @std.Json(raw: true) parameters: str }
+@derive(std.Json)
+priv struct ChatChoice { @std.Json(rename: "type") kind: str, function: FunctionName }
+@derive(std.Json)
+priv struct FunctionName { name: str }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ChatPart { Text { text: str }, ImageUrl { image_url: ImageUrl }, File { file: ChatFile } }
+@derive(std.Json)
+priv struct ImageUrl { url: str }
+@derive(std.Json)
+priv struct ChatFile { filename: str, file_data: str }
+
+priv fn chat_body(call: Call, streaming: bool) -> str fails { Error } {
+    let messages: Vec<WireMessage> = []
+    if !call.system.is_empty() { messages.push(WireMessage { role: "system", content: std.json.encode(call.system) }) }
+    for m in call.messages { messages.push(WireMessage { role: role_name(m.role), content: chat_content(m) }) }
+    let body = ChatBody { model: call.model.clone(), messages, temperature: call.temperature }
+    if call.max_tokens > 0 {
+        // OpenAI renamed it; the others kept the old name.
+        if call.provider == "openai" { body.max_completion_tokens = .Some(call.max_tokens) } else { body.max_tokens = .Some(call.max_tokens) }
+    }
+    if call.reasoning is .Some(e) { body.reasoning_effort = .Some(e.name()) }
+    if call.output is .Some(o) {
+        body.tools = [ChatTool { kind: "function", function: ChatFunction { name: o.name.clone(), description: o.description.clone(), parameters: fit_schema(o.schema, false)? } }]
+        body.tool_choice = .Some(ChatChoice { kind: "function", function: FunctionName { name: o.name.clone() } })
+    }
+    if streaming { body.stream = .Some(true); body.stream_options = .Some(StreamOptions { include_usage: true }) }
+    std.json.encode(body)
+}
+
+priv fn chat_content(m: Message) -> str {
+    if plain_content(m) is .Some(text) { return text }
+    let parts: Vec<ChatPart> = m.parts.map { p => match p {
+        .Text { text } => ChatPart.Text { text: text.clone() },
+        .Image { data, mime } => ChatPart.ImageUrl { image_url: ImageUrl { url: data_url(data, mime) } },
+        .File { data, mime } => if mime.starts_with("image/") {
+            ChatPart.ImageUrl { image_url: ImageUrl { url: data_url(data, mime) } }
+        } else {
+            ChatPart.File { file: ChatFile { filename: "document${extension(mime)}", file_data: data_url(data, mime) } }
+        },
+    } }
+    std.json.encode(parts)
+}
+
+priv fn data_url(data: Vec<u8>, mime: str) -> str { "data:$mime;base64,${base64(data)}" }
+
+/// `.pdf` for `application/pdf`.
+priv fn extension(mime: str) -> str {
+    let slash = std.text.find(mime, "/") catch { _ => return "" }
+    if slash + 1 == mime.len() { "" } else { ".${mime[slash + 1..mime.len()]}" }
+}
+
+@derive(std.Json)
+priv struct ChatAnswer {
+    model: Option<str> = .None,
+    choices: Option<Vec<ChatTurn>> = .None,
+    usage: Option<ChatUsage> = .None,
+    error: Option<Problem> = .None,
+}
+
+/// `message` in a whole answer, `delta` in a stream.
+@derive(std.Json)
+priv struct ChatTurn {
+    finish_reason: Option<str> = .None,
+    message: Option<ChatText> = .None,
+    delta: Option<ChatText> = .None,
+}
+
+@derive(std.Json)
+priv struct ChatText {
+    content: Option<str> = .None,
+    refusal: Option<str> = .None,
+    reasoning_content: Option<str> = .None,
+    tool_calls: Option<Vec<ChatToolCall>> = .None,
+}
+
+@derive(std.Json)
+priv struct ChatToolCall { id: Option<str> = .None, function: Option<ChatArguments> = .None }
+@derive(std.Json)
+priv struct ChatArguments { name: Option<str> = .None, arguments: Option<str> = .None }
+@derive(std.Json)
+priv struct ChatUsage { prompt_tokens: Option<u64> = .None, completion_tokens: Option<u64> = .None }
+
+priv fn read_chat(name: str, body: str) -> Reply fails { Error } {
+    let a = std.json.decode<ChatAnswer>(body) catch { e => fail unreadable(name, e.format()) }
+    if a.error is .Some(e) { fail Error.Failed { message: "$name: ${words(e)}" } }
+    let choices = a.choices.clone() ?? []
+    if choices.is_empty() { fail unreadable(name, "it has no choices") }
+    let m = choices[0].message.clone() ?? ChatText {}
+    let why = own(m.refusal)
+    if !why.is_empty() { fail Error.Refused { message: why } }
+    let r = Reply {
+        text: own(m.content), thinking: own(m.reasoning_content), model: own(a.model),
+        stop: chat_stop(own(choices[0].finish_reason))?, usage: chat_usage(a.usage),
+    }
+    for t in m.tool_calls.clone() ?? [] {
+        let f = t.function.clone() ?? ChatArguments {}
+        let arguments = own(f.arguments)
+        if (try std.json.Doc.parse(arguments)) is .Err(_) { arguments = "" }
+        r.tool_calls.push(ToolCall { id: own(t.id), name: own(f.name), arguments })
+    }
+    r
+}
+
+priv fn chat_usage(u: Option<ChatUsage>) -> Usage {
+    match u { .Some(x) => Usage { input_tokens: x.prompt_tokens ?? 0, output_tokens: x.completion_tokens ?? 0 }, .None => Usage {} }
+}
+
+priv fn chat_stop(reason: str) -> Stop fails { Error } {
+    match reason {
+        "length" => .Length,
+        "tool_calls" | "function_call" => .ToolUse,
+        "content_filter" => fail Error.Refused { message: "" },
+        _ => .Done,
+    }
+}
+
+/// Takes one event in, and returns the text it brought.
+priv fn chat_event(name: str, mut p: Progress, data: str) -> str fails { Error } {
+    if std.text.trim(data) == "[DONE]" { p.stopped = true; p.ended = true; return "" }
+    let e = std.json.decode<ChatAnswer>(data) catch { bad => fail unreadable(name, bad.format()) }
+    if e.error is .Some(problem) { fail Error.Failed { message: "$name: ${words(problem)}" } }
+    if e.model is .Some(m) { p.reply.model = m }
+    if e.usage is .Some(_) { p.reply.usage = chat_usage(e.usage) }
+    let out = ""
+    let choices = e.choices.clone() ?? []
+    if !choices.is_empty() {
+        if choices[0].delta is .Some(d) { out = own(d.content); p.reply.thinking.push(own(d.reasoning_content)); p.declined.push(own(d.refusal)) }
+        if choices[0].finish_reason is .Some(reason) {
+            if !p.declined.is_empty() { fail Error.Refused { message: p.declined.clone() } }
+            p.stopped = true
+            p.reply.stop = chat_stop(reason)?
+        }
+    }
+    out
+}

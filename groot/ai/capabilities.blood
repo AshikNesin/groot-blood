@@ -1,0 +1,66 @@
+/// What models accept, judged by their names.
+namespace groot.ai
+
+/// The attachments a model reads.
+@derive(Copy, Eq, Show)
+pub struct Capabilities { pub documents: bool, pub images: bool }
+
+/// Looks a model up by its id. A model nobody listed is taken to read images only.
+pub fn capabilities(model: str) -> Capabilities {
+    let id = std.text.ascii_lower_str(model)
+    let all = Capabilities { documents: true, images: true }
+    let images = Capabilities { documents: false, images: true }
+    let none = Capabilities { documents: false, images: false }
+    if any_of(id, ["gemini", "claude", "anthropic"]) { return all }
+    if id.contains("gpt-oss") { return none }
+    if any_of(id, ["gpt-4o", "gpt-4.1", "gpt-5", "openai/"]) { return all }
+    if is_vision_variant(id) { return images }
+    if any_of(id, ["glm", "deepseek", "qwen", "minimax", "mimo"]) { return none }
+    images
+}
+
+/// The highest effort a model takes, or `None` when it has no such control.
+pub fn max_effort(model: str) -> Option<Effort> {
+    let id = std.text.ascii_lower_str(model)
+    if id.contains("kimi-k3") { return .Some(.Max) }
+    if any_of(id, ["deepseek-v4", "glm-5.2", "qwen3.8"]) { return .Some(.Xhigh) }
+    if any_of(id, ["kimi-k2", "qwen3.7", "mimo", "minimax"]) { return .None }
+    .Some(.High)
+}
+
+/// `asked`, lowered to what the model takes.
+pub fn clamp_effort(model: str, asked: Effort) -> Option<Effort> {
+    match max_effort(model) { .Some(top) => .Some(if asked > top { top } else { asked }), .None => .None }
+}
+
+priv fn any_of(id: str, words: Vec<str>) -> bool { words.any { w => id.contains(w) } }
+
+/// `qwen3-vl-plus` and `glm-4.5v`: the models of a text-only family that see.
+priv fn is_vision_variant(id: str) -> bool {
+    let qwen = std.text.find(id, "qwen") ?? id.len()
+    if id[qwen..id.len()].clone().contains("-vl") { return true }
+    let start = (std.text.find(id, "glm-") catch { _ => return false }) + 4
+    let word = std.text.split(id[start..id.len()].clone(), "-")[0].clone()
+    word.ends_with("v")
+}
+
+test "attachments by model" {
+    let all = Capabilities { documents: true, images: true }
+    let images = Capabilities { documents: false, images: true }
+    let none = Capabilities { documents: false, images: false }
+    let cases: Vec<(str, Capabilities)> = [
+        ("google/gemini-3-flash-preview", all), ("claude-opus-5-5", all), ("Claude-Opus-5-5", all), ("openai/gpt-oss-120b", none),
+        ("gpt-5-mini", all), ("qwen3-vl-plus", images), ("qwen3-max", none), ("glm-4.5v", images), ("glm-4.5v-flash", images),
+        ("glm-5.2", none), ("cline-pass/deepseek-v4-pro", none), ("cline-pass/kimi-k2.6", images), ("something-new", images), ("", images),
+    ]
+    for c in cases { assert capabilities(c.0) == c.1 }
+}
+
+test "effort is lowered to what a model takes" {
+    assert clamp_effort("glm-5.2", .Max) == .Some(.Xhigh)
+    assert clamp_effort("kimi-k3", .Max) == .Some(.Max)
+    assert clamp_effort("unknown", .Max) == .Some(.High)
+    assert clamp_effort("unknown", .Low) == .Some(.Low)
+    assert clamp_effort("kimi-k2.6", .High) is .None
+    assert clamp_effort("minimax-m3", .Low) is .None
+}
