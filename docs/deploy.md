@@ -10,7 +10,7 @@ docker run -d --name app -p 3000:3000 -v app-data:/data \
   groot-blood
 ```
 
-Keep the `ADMIN_AUTH_KEY` you make: the setup page asks for it when you create the first account.
+Keep the `ADMIN_AUTH_KEY` you make: adding more accounts through `/api/v1/auth/users` asks for it. Open the app right after the first start and create your account, because until then anyone who reaches it can.
 
 The image holds `bin/app` and `web/dist`, runs as the user `app` (id 10001), and keeps everything it writes in `/data`: the database and the uploads. Mount a volume there or you lose them with the container. If you mount a folder of the host instead, make it writable first: `chown 10001 folder`.
 
