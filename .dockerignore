@@ -1,0 +1,15 @@
+# What the image doesn't need, and what must not end up in it.
+.git
+.github
+.blood
+.env
+bin
+data
+docs
+local
+target
+*.db
+*.db-shm
+*.db-wal
+web/dist
+**/node_modules
