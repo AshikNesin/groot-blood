@@ -39,6 +39,14 @@ Lock {
       path: "pkg/crypto"
     }
     LockedDep {
+      name: "decimal"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:992744add7e6f3988f56de7721a2575f4702796a19ef3696916824eddeaa8969"
+      path: "pkg/decimal"
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -66,6 +74,36 @@ Lock {
       hash: "blake3:1c14b6fd39f6af9fd9d6832941223986b6d08e2efcdc57af213548b08b47c1ee"
       path: "pkg/log"
       caps: [.Clock, .Env, .Fs, .Stdio]
+    }
+    LockedDep {
+      name: "otel"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:7a371e84454a40e803c41f2e818168fa0cf5e137caacad25d137717a7d12d348"
+      path: "pkg/otel"
+      deps: ["decimal", "proto"]
+      caps: [.Clock, .Env, .Random]
+    }
+    LockedDep {
+      name: "otel.http"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.27"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:8a5e26ebbbf9919da01ab5f9b5bbe1e346926cc6e50df28175c4608b84d3199f"
+      path: "pkg/otel/http"
+      deps: ["http", "log", "otel", "schedule"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    }
+    LockedDep {
+      name: "proto"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+      hash: "blake3:67f43365fab57ade6b299b227febc6d7e7e2b46dcf515e442e8980c88d8162cd"
+      path: "pkg/proto"
     }
     LockedDep {
       name: "schedule"

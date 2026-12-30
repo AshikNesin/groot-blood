@@ -1,0 +1,152 @@
+namespace groot.logging
+
+priv fn env(move vars: Vec<(str, str)>) -> groot.config.Env { groot.config.Env { vars: move vars } }
+
+priv fn reason(move vars: Vec<(str, str)>) -> str {
+    match try endpoint(env(move vars)) { .Ok(found) => if found is .Some(_) { "on" } else { "off" }, .Err(Off { reason }) => reason.clone() }
+}
+
+priv fn url(move vars: Vec<(str, str)>) -> str {
+    let found = endpoint(env(move vars)) catch { Off { reason } => return reason.clone() }
+    match found { .Some(c) => c.url(.Logs), .None => "" }
+}
+
+test "where logs go" {
+    assert url([]) == ""
+    assert url([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318/")]) == "http://collector:4318/v1/logs"
+    assert url([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318"), ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://b/custom")]) == "https://b/custom"
+    assert reason([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318"), ("OTEL_LOGS_EXPORTER", "otlp, none")]) == "OTEL_LOGS_EXPORTER is none, so no logs are exported."
+    assert reason([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318"), ("OTEL_LOGS_EXPORTER", "console")]) == "OTEL_LOGS_EXPORTER is console; only otlp is supported."
+    assert reason([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318"), ("OTEL_LOGS_EXPORTER", "console,otlp")]) == "on"
+    assert reason([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318"), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")]).contains("http/protobuf")
+    assert reason([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318"), ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "grpc")]) == "OTLP settings: unsupported OTLP protocol: grpc."
+    assert reason([("OTEL_EXPORTER_OTLP_ENDPOINT", "ftp://a")]) == "The OTLP logs endpoint \"ftp://a\" is not an http:// or https:// URL."
+    // Settings with a secret in them are refused without repeating it.
+    assert !reason([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://me:hunter2@a:4318")]).contains("hunter2")
+    assert !reason([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318"), ("OTEL_EXPORTER_OTLP_HEADERS", "hunter2")]).contains("hunter2")
+}
+
+test "headers add up and the logs ones win" {
+    let found = endpoint(env([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318"),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Basic%20abc%3D, x-org=one"), ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "X-Org=two"),
+    ]))?
+    let config = found.get()?
+    let seen = config.headers.map { h => "${h.name}: ${std.Redacted.expose(h.value)}" }
+    assert std.text.join(seen, "\n") == "X-Org: two\nAuthorization: Basic abc="
+}
+
+priv fn service_name(move vars: Vec<(str, str)>) -> str {
+    let r = resource(env(move vars), "Todo")
+    for a in r.attributes { if a.key == "service.name" && a.value is .Str(s) { return s.clone() } }
+    ""
+}
+
+test "the service has a name" {
+    assert service_name([]) == "Todo"
+    assert service_name([("OTEL_RESOURCE_ATTRIBUTES", "service.name=shop,team=a%20b")]) == "shop"
+    assert service_name([("OTEL_RESOURCE_ATTRIBUTES", "service.name=shop"), ("OTEL_SERVICE_NAME", "till")]) == "till"
+    let r = resource(env([("OTEL_RESOURCE_ATTRIBUTES", "team=a%20b,broken")]), "Todo")
+    assert r.attributes.any { a => a.key == "team" && a.value == .Str("a b") }
+}
+
+priv fn collector(status: u16) -> http.ClientStubConfig {
+    http.ClientStubConfig { routes: [http.StubRoute.text(.Post, .Url { url: "http://collector:4318/v1/logs" }, status, "")] }
+}
+
+priv fn exporting() -> Logs {
+    let e = env([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"), ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=key")])
+    let logs = Logs.open(e, groot.config.Config { app_name: "Todo" })
+    logs.settings = Settings {}
+    logs
+}
+
+test "lines arrive at the collector, the last ones too" {
+    let logs = exporting()
+    defer logs.close()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(collector(200)), std.tasks.PoolTasks, std.sys.Signals.Test, Scrubber.None } {
+        let kept = logs.run() {
+            provide { Logger(logs) } {
+                let span = std.Log.span("request", [.Str("reqId", "abc")])
+                std.Log.warn("low", [.Str("secret", "s3"), .Uint("left", 2)])
+                span.end()
+            }
+            7u64
+        }
+        assert kept == 7
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].headers.get("authorization") == .Some("key")
+        assert sent[0].headers.get("content-type") == .Some("application/x-protobuf")
+        let expected = otel.encode_export_logs_request(otel.ExportLogsRequest { resource_logs: [otel.ResourceLogs {
+            resource: otel.Resource.standard().merge(otel.Resource.with_service_name("Todo")),
+            scope_logs: [otel.ScopeLogs { scope: otel.Scope.new("groot"), log_records: [otel.LogRecord {
+                severity_number: .Warn, severity_text: "WARN", body: .Some(.Str("low")),
+                attributes: [
+                    otel.Attribute.str("requestId", "abc"), otel.Attribute.str("reqId", "abc"),
+                    otel.Attribute.str("secret", "[REDACTED]"), otel.Attribute.int("left", 2),
+                ],
+            }] }],
+        }] })
+        let .Bytes(body) = sent[0].body else { assert false; return }
+        assert body == expected
+        // The exporter's own lines stay on the console.
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Exporting logs over OTLP")
+    }
+}
+
+test "a collector that is down costs log lines and nothing else" {
+    for status in [503u16, 400] {
+        let logs = exporting()
+        defer logs.close()
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(collector(status)), std.tasks.PoolTasks, std.sys.Signals.Test, Scrubber.None } {
+            let kept = logs.run() {
+                provide { Logger(logs) } { std.Log.info("one") }
+                "answer"
+            }
+            assert kept == "answer"
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("\"reason\":\"HTTP $status\",\"msg\":\"Log export failed\"")
+            assert err.contains("\"lines\":1,\"msg\":\"Some log lines were not exported\"")
+            if status == 400 { assert http.ClientStubCtrl.request_count() == 1 }
+        }
+    }
+}
+
+priv fn broken() needs { std.Log } fails { std.Malformed } {
+    std.Log.info("last words")
+    fail std.Malformed { at: 0 }
+}
+
+priv fn run_broken(logs: Logs) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, Scrubber } fails { std.Malformed } {
+    logs.run() { provide { Logger(logs) } { broken()? } }
+}
+
+test "an app that fails still sends its last lines" {
+    let logs = exporting()
+    defer logs.close()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(collector(200)), std.tasks.PoolTasks, std.sys.Signals.Test, Scrubber.None } {
+        let r = try run_broken(logs)
+        assert r is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "the queue is bounded, and so is a line" {
+    let logs = exporting()
+    defer logs.close()
+    for _ in 0..QUEUE + 100 { offer(logs, 1, .Info, "x", []) }
+    assert logs.queue.len() == QUEUE
+    assert std.sync.Shared.with_mutex(logs.dropped) { mut n => n } == 100
+    let _ = logs.queue.recv()?
+    let long = "é".repeat(MAX_TEXT)
+    let many: Vec<log.OwnedField> = []
+    for i in 0..200 { many.push(log.OwnedField.str("k$i", long)) }
+    offer(logs, 1, .Info, move long, move many)
+    let all: Vec<otel.LogRecord> = []
+    let _ = logs.queue.drain(mut all)
+    let last = all[all.len() - 1].clone()
+    assert last.attributes.len() == MAX_FIELDS && last.dropped_attributes_count == 72
+    let .Some(.Str(text)) = last.body else { assert false; return }
+    assert text.len() <= MAX_TEXT
+}

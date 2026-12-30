@@ -7,24 +7,22 @@ pub fn main() -> u8 fails { sql.Error, std.sys.IoError, http.RouteConflict, http
             groot.config.Invalid { message } => { std.sys.Stdio.eprintln("error: $message"); return 1 }
         }
         let config = app.config.configure(env)
-        let level = groot.logging.level(config.log_level)
-        let format: log.Stderr.Format = if env.is_production() { .Json } else { .Text }
+        let logs = groot.logging.Logs.open(env, config)
+        defer logs.close()
         let path = env.database_path.clone()
         // The endpoints in the environment (S3, OTLP, AI) are the owner's and may be on a private
         // network. Code that fetches an address a stranger gives must provide `http.Client.Live`,
         // which refuses private addresses, around that call.
         let outbound = http.ClientReactorConfig { allow_private_ips: true, allow_http: true }
-        provide {
-            groot.Conf.Of(move env, move config),
-            std.Log.Null, log.Stderr(log.Stderr.Config { format, min_level: level }),
-            http.DnsLookup, http.Client.Reactor(outbound),
-            sql.sqlite.Open(path, readers: 4),
-            groot.ratelimit.Limiter.Memory,
-        } {
-            // Wait for the disk on every commit, so a power cut can't undo an answered write.
-            sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
-            let _ = groot.db.migrate(app.migrations.ALL())?
-            provide { groot.Kit.Live, Root.Live, Root.Http.App, groot.Background.None } { groot.server.run()? }
+        provide { groot.Conf.Of(move env, move config), http.DnsLookup, http.Client.Reactor(outbound) } {
+            logs.run() {
+                provide { groot.logging.Logger(logs), groot.logging.Scrubber.None, sql.sqlite.Open(path, readers: 4), groot.ratelimit.Limiter.Memory } {
+                    // Wait for the disk on every commit, so a power cut can't undo an answered write.
+                    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+                    let _ = groot.db.migrate(app.migrations.ALL())?
+                    provide { groot.Kit.Live, Root.Live, Root.Http.App, groot.Background.None } { groot.server.run()? }
+                }
+            }
         }
         0
     }

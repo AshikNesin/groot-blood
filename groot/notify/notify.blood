@@ -1,0 +1,83 @@
+/// Push notifications to your own phone, through [Pushover](https://pushover.net).
+///
+/// ```
+/// let _ = groot.notify.send(title: "Backup", message: "Done in 4 s")?
+/// ```
+///
+/// Off until `PUSHOVER_USER_KEY` and `PUSHOVER_API_TOKEN` are both set: then `send` does nothing
+/// and answers `false`.
+namespace groot.notify
+
+pub struct Notification {
+    pub title: str,
+    pub message: str,
+    /// -2 (no alert) to 2 (repeats every minute for an hour until you confirm it).
+    pub priority: i64 = 0,
+    /// A link to show, and its text.
+    pub url: str = "",
+    pub url_title: str = "",
+}
+
+/// Pushover refused the message or couldn't be reached.
+@derive(Eq, Show)
+pub struct Failed { pub reason: str }
+
+priv const PUSHOVER: str = "https://api.pushover.net/1/messages.json"
+
+/// Whether both keys are set.
+pub fn enabled() -> bool needs { groot.Conf } {
+    let env = groot.Conf.env()
+    !env.var("PUSHOVER_USER_KEY").is_empty() && !env.var("PUSHOVER_API_TOKEN").is_empty()
+}
+
+/// Sends `note` and answers whether it went out. It waits for Pushover (15 seconds at most).
+pub fn send(note: Notification) -> bool needs { http.Client, groot.Conf, std.Log } fails { Failed } {
+    if !enabled() {
+        std.Log.debug("Pushover keys not configured, skipping push notification")
+        return false
+    }
+    let env = groot.Conf.env()
+    let form = ""
+    field(mut form, "token", env.var("PUSHOVER_API_TOKEN"))
+    field(mut form, "user", env.var("PUSHOVER_USER_KEY"))
+    field(mut form, "title", note.title)
+    field(mut form, "message", note.message)
+    field(mut form, "priority", "${note.priority}")
+    if note.priority == 2 {
+        // Pushover refuses an emergency that doesn't say how long to repeat.
+        field(mut form, "retry", "60")
+        field(mut form, "expire", "3600")
+    }
+    if !note.url.is_empty() { field(mut form, "url", note.url) }
+    if !note.url_title.is_empty() { field(mut form, "url_title", note.url_title) }
+
+    let answer = try {
+        let req = http.ClientRequest.post(PUSHOVER)
+            .with_text_body(form)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+            .with_max_response_bytes(65_536)
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind, .. } => fail Failed { reason: "Pushover request failed: ${std.text.show(kind)}" },
+        http.ClientError.Response { status, .. } => fail Failed { reason: "Pushover request failed with status $status" },
+        _ => fail Failed { reason: "Pushover request failed: invalid header" },
+    }
+    if !answer.is_ok() { fail Failed { reason: "Pushover request failed with status ${answer.status}" } }
+    true
+}
+
+/// Tells you a production server has started. The server calls this; a failure is only logged.
+pub fn server_started() needs { http.Client, groot.Conf, std.Log } {
+    let env = groot.Conf.env()
+    if !env.is_production() { return }
+    let note = Notification { title: "Server started", message: "Server is running on port ${env.port} in ${env.mode} mode" }
+    let _ = send(note) catch { Failed { reason } => { std.Log.warn("Startup notification not sent", [.Str("reason", reason)]); false } }
+}
+
+priv fn field(mut form: str, name: str, value: str) {
+    if !form.is_empty() { form.push("&") }
+    form.push(name)
+    form.push("=")
+    std.url.encode_form(mut form, value)
+}

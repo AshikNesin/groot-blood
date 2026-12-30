@@ -1,6 +1,14 @@
 namespace groot.logging
 
-/// The least severe level `name` lets through.
-pub fn level(name: str) -> std.log.Level {
-    match name { "trace" => .Trace, "debug" => .Debug, "info" | "" => .Info, "warn" => .Warn, _ => .Error }
+/// The least severe level `name` lets through, or `None` when nothing is logged. Blood has no
+/// level above `error`, so `fatal` is as quiet as `silent`.
+pub fn level(name: str) -> Option<std.log.Level> {
+    match name {
+        "trace" => .Some(.Trace),
+        "debug" => .Some(.Debug),
+        "info" | "" => .Some(.Info),
+        "warn" => .Some(.Warn),
+        "error" => .Some(.Error),
+        _ => .None,
+    }
 }

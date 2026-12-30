@@ -1,0 +1,266 @@
+namespace groot.logging
+
+/// Where log lines go besides the console: an OTLP collector over HTTP (Grafana, OpenObserve, the
+/// OpenTelemetry Collector), chosen by the standard `OTEL_*` variables.
+///
+/// Logging a line only puts it in a queue, so a slow collector never holds up a request. One task
+/// sends what is queued every two seconds. When the collector is down it waits longer and longer
+/// between tries; the queue holds [[QUEUE]] lines and drops new ones while it is full.
+///
+/// ```
+/// let logs = groot.logging.Logs.open(env, config)
+/// defer logs.close()
+/// logs.run() { provide { groot.logging.Logger(logs) } { .. the app .. } }
+/// ```
+pub struct Logs {
+    pub settings: Settings,
+    /// Whether lines are exported.
+    pub on: bool,
+    /// Why export is off although an endpoint is set (`""`: nothing to say).
+    pub problem: str,
+    priv config: otel.http.Config,
+    priv resource: otel.Resource,
+    priv queue: std.sync.Channel<otel.LogRecord>,
+    priv dropped: std.sync.Shared<std.sync.Mutex<u64>>,
+    /// Held while a line is written.
+    priv output: std.sync.Shared<std.sync.Mutex<bool>>,
+}
+
+/// Lines kept while they wait to be sent.
+pub const QUEUE: u64 = 2048
+priv const BATCH: u64 = 512
+priv const EVERY_NS: u64 = 2_000_000_000
+/// How long a stopping app goes on sending.
+priv const FLUSH_NS: u64 = 5_000_000_000
+/// How long one export may take, unless `OTEL_EXPORTER_OTLP_TIMEOUT` says otherwise. A collector
+/// that hangs holds up a stop for as long, and `docker stop` kills after ten seconds.
+priv const TIMEOUT_NS: u64 = 5_000_000_000
+/// Longer texts are cut before they are queued, and further fields left out.
+priv const MAX_TEXT: u64 = 8_192
+priv const MAX_FIELDS: u64 = 128
+
+/// Reads the settings. A mistake in them turns export off with a warning; the app still starts.
+pub fn Logs.open(env: groot.config.Env, config: groot.config.Config) -> Logs {
+    let logs = Logs {
+        settings: Settings.from(env, config), on: false, problem: "",
+        config: otel.http.Config {}, resource: resource(env, config.app_name),
+        queue: std.sync.Channel.new<otel.LogRecord>(QUEUE),
+        dropped: std.sync.Shared.new_mutex<u64>(0), output: std.sync.Shared.new_mutex<bool>(true),
+    }
+    match try endpoint(env) {
+        .Ok(.Some(found)) => { logs.config = move found; logs.on = true },
+        .Ok(.None) => {},
+        .Err(Off { reason }) => logs.problem = reason.clone(),
+    }
+    logs
+}
+
+pub fn Logs.close(move logs: Logs) {
+    let Logs { queue, dropped, output, .. } = move logs
+    queue.release()
+    std.sync.Shared.release_mutex(move dropped)
+    std.sync.Shared.release_mutex(move output)
+}
+
+/// Why nothing is exported.
+priv struct Off { reason: str }
+
+/// The `OTEL_*` variables, those from `.env` included.
+priv fn otel_vars(env: groot.config.Env) -> std.sys.EnvMap {
+    let m = std.sys.EnvMap.empty()
+    for v in env.vars { if v.0.starts_with("OTEL_") { m = std.sys.EnvMap.set(m.clone(), v.0, env.var(v.0)) ?? m } }
+    m
+}
+
+/// Where and how to export, or `None` when no endpoint is set.
+priv fn endpoint(env: groot.config.Env) -> Option<otel.http.Config> fails { Off } {
+    if env.var("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT").is_empty() && env.var("OTEL_EXPORTER_OTLP_ENDPOINT").is_empty() { return .None }
+    let exporters = std.text.ascii_lower_str(env.var("OTEL_LOGS_EXPORTER"))
+    let names = groot.config.list(exporters)
+    if names.contains("none") { fail Off { reason: "OTEL_LOGS_EXPORTER is none, so no logs are exported." } }
+    if !names.is_empty() && !names.contains("otlp") { fail Off { reason: "OTEL_LOGS_EXPORTER is $exporters; only otlp is supported." } }
+    provide { std.sys.Env.Fixed(otel_vars(env)) } {
+        let config = otel.http.Config.from_env(.Logs) catch {
+            otel.http.Error.UnsupportedProtocol => fail Off { reason: "OTLP protocol http/json is not supported for logs; use http/protobuf." },
+            otel.http.Error.UserinfoNotAllowed => fail Off { reason: "The OTLP endpoint can't hold a user and password; use OTEL_EXPORTER_OTLP_HEADERS." },
+            otel.http.Error.InvalidEndpoint { endpoint } => fail Off { reason: "The OTLP logs endpoint \"$endpoint\" is not an http:// or https:// URL." },
+            otel.http.Error.InvalidHeader { name } => fail Off { reason: "The OTLP header \"$name\" is not valid." },
+            otel.Error.InvalidConfig { detail } => fail Off { reason: "OTLP settings: $detail." },
+            _ => fail Off { reason: "The OTLP settings are not valid." },
+        }
+        if env.var("OTEL_EXPORTER_OTLP_TIMEOUT").is_empty() && env.var("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT").is_empty() { config.timeout = std.time.nanos(TIMEOUT_NS) }
+        // The logs headers add to the general ones; `from_env` takes one or the other.
+        if !env.var("OTEL_EXPORTER_OTLP_LOGS_HEADERS").is_empty() {
+            for h in otel.parse_headers_env(env.var("OTEL_EXPORTER_OTLP_HEADERS")) ?? [] {
+                if !(config.headers.any { own => std.text.eq_ignore_ascii_case(own.name, h.name) }) {
+                    config.headers.push(otel.Header { name: h.name.clone(), value: std.Redacted.new<str>(std.Redacted.expose(h.value).to_owned()) })
+                }
+            }
+        }
+        .Some(move config)
+    }
+}
+
+/// Who is logging: `OTEL_SERVICE_NAME`, else `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, else
+/// the app's name.
+priv fn resource(env: groot.config.Env, app: str) -> otel.Resource {
+    provide { std.sys.Env.Fixed(otel_vars(env)) } {
+        let r = otel.resource_from_env()
+        for a in mut r.attributes { if a.key == "service.name" && a.value == .Str("unknown_service") { a.value = .Str(app.clone()) } }
+        r
+    }
+}
+
+/// Queues one written line. Never waits.
+priv fn offer(logs: Logs, ms: i64, level: std.log.Level, move msg: str, move fields: Vec<log.OwnedField>) {
+    if !logs.on { return }
+    let at = std.u64.saturating_mul(ms.to_u64(), 1_000_000)
+    let record = otel.LogRecord {
+        time_unix_nano: at, observed_time_unix_nano: at,
+        severity_number: otel.SeverityNumber.from_level(level), severity_text: std.text.ascii_upper_str(level.as_str()),
+        body: .Some(.Str(cut(msg))),
+    }
+    for f in fields {
+        if f.key == "level" || f.key == "time" || f.key == "msg" { continue }
+        // The name groot's collectors search for.
+        if f.key == "reqId" && f.value is .Str(id) { record.attributes.push(otel.Attribute.str("requestId", cut(id))) }
+        record.attributes.push(attribute(f))
+    }
+    if record.attributes.len() > MAX_FIELDS {
+        record.dropped_attributes_count = (record.attributes.len() - MAX_FIELDS).to_u32()
+        record.attributes.truncate(MAX_FIELDS)
+    }
+    if logs.queue.try_send(move record) is .Err(_) { std.sync.Shared.with_mutex(logs.dropped) { mut n => n += 1 } }
+}
+
+priv fn attribute(f: log.OwnedField) -> otel.Attribute {
+    match f.value {
+        .Str(s) => otel.Attribute.str(f.key, cut(s)),
+        .Int(n) => otel.Attribute.int(f.key, n),
+        .Uint(n) => if n <= std.i64.MAX.to_u64() { otel.Attribute.int(f.key, n.to_i64()) } else { otel.Attribute.str(f.key, "$n") },
+        .Float(x) => otel.Attribute.float(f.key, x),
+        .Bool(b) => otel.Attribute.bool(f.key, b),
+    }
+}
+
+priv fn cut(s: str) -> str { if s.len() <= MAX_TEXT { s.clone() } else { s[0..s.floor_char_boundary(MAX_TEXT)].clone() } }
+
+/// Runs `body` with the exporter beside it, then sends what is still queued (5 seconds at most).
+/// The exporter uses the `http.Client` around this call and logs to the console only, so it can't
+/// feed itself.
+@inline
+pub fn Logs.run<R: ?Discard>(logs: Logs, body: () -> R from { body } fails E) -> R needs {
+    http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks,
+} fails E {
+    // Only threads started after this leave SIGTERM to the server, which stops cleanly on it.
+    let signals = hold_signals()
+    defer release_signals(move signals)
+    scope {
+        let sender = fork { provide { Console(logs) } { logs.send_all() } }
+        defer {
+            logs.queue.close()
+            sender.join_ok()
+        }
+        body()?
+    }
+}
+
+priv fn hold_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    .Some(std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => return .None })
+}
+
+priv fn release_signals(move held: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move held is .Some(w) { std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => {} } }
+}
+
+/// Sends batches until the queue is closed and empty.
+priv fn Logs.send_all(logs: Logs) needs { http.Client, std.sys.Clock, std.Log } {
+    if !logs.problem.is_empty() { std.Log.warn(logs.problem) }
+    if !logs.on { return }
+    std.Log.info("Exporting logs over OTLP", [.Str("endpoint", logs.config.url(.Logs))])
+    let exporter = otel.http.Exporter.new(logs.config.clone())
+    let batch = otel.ExportLogsRequest { resource_logs: [otel.ResourceLogs {
+        resource: logs.resource.clone(), scope_logs: [otel.ScopeLogs { scope: otel.Scope.new("groot") }],
+    }] }
+    let failures: u64 = 0
+    let lost: u64 = 0
+    let flush_until: u64 = 0
+    loop {
+        if size(batch) == 0 { logs.fill(mut batch) }
+        if size(batch) == 0 { break }
+        let stopping = logs.queue.is_closed()
+        if stopping {
+            let now = std.sys.Clock.now()
+            if flush_until == 0 {
+                flush_until = now + FLUSH_NS
+                let last = logs.config.clone()
+                last.timeout = std.time.nanos(FLUSH_NS)
+                last.max_retries = 0
+                exporter = otel.http.Exporter.new(move last)
+            } else if now >= flush_until { break }
+        }
+        let refused: u64 = match send(mut exporter, batch) {
+            .Sent(refused) => refused,
+            .Failed { again, reason } => {
+                if failures == 0 { std.Log.warn("Log export failed", [.Str("reason", reason)]) }
+                failures += 1
+                if again {
+                    // Stopping: it has just failed, so don't hold the app up with another try.
+                    if logs.queue.is_closed() { break }
+                    logs.pause(backoff(failures))
+                    continue
+                }
+                size(batch)
+            },
+        }
+        if refused > 0 { lost += refused } else if failures > 0 { std.Log.info("Log export works again"); failures = 0 }
+        batch.resource_logs[0].scope_logs[0].log_records.clear()
+        continue
+    }
+    lost += size(batch) + logs.queue.len() + std.sync.Shared.with_mutex(logs.dropped) { mut n => n }
+    if lost > 0 { std.Log.warn("Some log lines were not exported", [.Uint("lines", lost)]) }
+}
+
+priv enum Outcome {
+    /// Arrived; the collector turned down this many lines.
+    Sent(u64),
+    Failed { again: bool, reason: str },
+}
+
+priv fn send(mut exporter: otel.http.Exporter, batch: otel.ExportLogsRequest) -> Outcome needs { http.Client, std.sys.Clock } {
+    let answer = exporter.export_logs(batch) catch {
+        otel.http.Error.Transport { retryable, message, .. } => return .Failed { again: retryable, reason: message.clone() },
+        // It arrived, but the answer can't be read.
+        _ => return .Sent(0),
+    }
+    match answer.partial_success { .Some(p) => .Sent(std.num.max(p.rejected_log_records, 0).to_u64()), .None => .Sent(0) }
+}
+
+/// 1, 2, 4 .. 60 seconds.
+priv fn backoff(failures: u64) -> u64 {
+    let seconds: u64 = if failures > 6 { 60 } else { 1 << (failures - 1) }
+    seconds * 1_000_000_000
+}
+
+/// Waits `ns`, or until the app stops.
+priv fn Logs.pause(logs: Logs, ns: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ns
+    while !logs.queue.is_closed() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(100)) }
+}
+
+/// Waits for a line, then for two seconds or a full batch.
+priv fn Logs.fill(logs: Logs, mut batch: otel.ExportLogsRequest) needs { std.sys.Clock } {
+    let first = logs.queue.recv() catch { _ => return }
+    batch.resource_logs[0].scope_logs[0].log_records.push(move first)
+    let until = std.sys.Clock.now() + EVERY_NS
+    while size(batch) < BATCH {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        match logs.queue.recv_timeout(until - now) {
+            .Ok(next) => batch.resource_logs[0].scope_logs[0].log_records.push(move next),
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn size(batch: otel.ExportLogsRequest) -> u64 { batch.resource_logs[0].scope_logs[0].log_records.len() }

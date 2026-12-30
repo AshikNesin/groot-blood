@@ -1,0 +1,111 @@
+namespace groot.logging
+
+priv fn logs(move settings: Settings) -> Logs {
+    let l = Logs.open(groot.config.Env {}, groot.config.Config {})
+    l.settings = move settings
+    l
+}
+
+priv layer Vault: Scrubber {
+    fn scrub(text: str) -> str { std.text.replace(text, "sk-live-123", "[vault:stripe]") }
+}
+
+test "a line is one JSON object" {
+    let l = logs(Settings { base: [log.OwnedField.str("service", "groot"), log.OwnedField.str("env", "production")] })
+    defer l.close()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Scrubber.None } {
+        provide { Logger(l) } {
+            std.Log.info("Job \"done\"\n", [.Str("jobId", "j1"), .Int("count", -3), .Bool("ok", true), .Float("share", 0.5), .Str("jobId", "j2"), .Str("msg", "no")])
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"level\":\"info\",\"time\":\"1970-01-01T00:00:00.000Z\",\"service\":\"groot\",\"env\":\"production\",\"jobId\":\"j2\",\"count\":-3,\"ok\":true,\"share\":0.5,\"msg\":\"Job \\\"done\\\"\\n\"}\n"
+    }
+}
+
+test "the level decides what is written, and silent writes nothing" {
+    let warn = logs(Settings { level: level("warn") })
+    defer warn.close()
+    let silent = logs(Settings { level: level("silent") })
+    defer silent.close()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Scrubber.None } {
+        provide { Logger(warn) } {
+            std.Log.info("hidden")
+            std.Log.warn("shown")
+            std.Log.error("bad")
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("\"level\":\"warn\"") && err.contains("\"level\":\"error\"") && !err.contains("hidden")
+        std.sys.Stdio.Capture.clear_stderr()
+        provide { Logger(silent) } {
+            let span = std.Log.span_at(.Error, "", .None, "request")
+            std.Log.error("nothing")
+            span.end()
+            assert !std.Log.enabled(.Error, "")
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "" && std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+    assert level("trace") == .Some(.Trace) && level("") == .Some(.Info) && level("fatal") is .None
+}
+
+test "secrets are masked by name, and the scrubber sees the rest" {
+    let l = logs(Settings {})
+    defer l.close()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Vault } {
+        provide { Logger(l) } {
+            std.Log.info("key sk-live-123 used", [
+                .Str("Password", "hunter2"), .Str("note", "token sk-live-123"), .Str("headers.authorization", "Bearer x"), .Int("otp", 123456), .Str("passwords", "two"),
+            ])
+        }
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"Password\":\"[REDACTED]\",\"note\":\"token [vault:stripe]\",\"headers.authorization\":\"[REDACTED]\",\"otp\":\"[REDACTED]\",\"passwords\":\"two\",\"msg\":\"key [vault:stripe] used\"}")
+    }
+}
+
+test "lines inside a span carry its fields" {
+    let l = logs(Settings {})
+    defer l.close()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Scrubber.None } {
+        provide { Logger(l) } {
+            let outer = std.Log.span("request", [.Str("reqId", "abc"), .Str("password", "p")])
+            let inner = std.Log.span("job", [.Str("jobId", "7")])
+            std.Log.info("both")
+            inner.end()
+            std.Log.info("one")
+            outer.end()
+            std.Log.info("none")
+        }
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines[0].contains("\"reqId\":\"abc\",\"password\":\"[REDACTED]\",\"jobId\":\"7\",\"msg\":\"both\"")
+        assert lines[1].contains("\"reqId\":\"abc\"") && !lines[1].contains("jobId")
+        assert !lines[2].contains("reqId")
+    }
+}
+
+test "a development line is readable and can't be forged" {
+    let l = logs(Settings { pretty: true, base: [log.OwnedField.str("service", "groot")] })
+    defer l.close()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Scrubber.None } {
+        provide { Logger(l) } {
+            std.Log.info("hello", [.Str("k", "v"), .Int("n", 1)])
+            std.Log.info("a\nb\u{1b}[2J ö")
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "00:00:00 INFO  hello {\"k\":\"v\",\"n\":1}\n00:00:00 INFO  a\\nb\\u001b[2J ö\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.set_tty(true)
+        provide { Logger(l) } { std.Log.info("hello", [.Str("k", "v")]) }
+        assert std.sys.Stdio.Capture.stdout_text()? == "\u{1b}[2m00:00:00\u{1b}[0m \u{1b}[32mINFO \u{1b}[0m hello\u{1b}[2m {\"k\":\"v\"}\u{1b}[0m\n"
+    }
+}
+
+test "a slow operation is logged" {
+    let l = logs(Settings {})
+    defer l.close()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Scrubber.None } {
+        provide { Logger(l) } {
+            performance("import", 1500)
+            performance("quick", 10)
+        }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"type\":\"performance\",\"operation\":\"import\",\"duration\":\"1500ms\",\"msg\":\"Performance: import completed in 1500ms\"")
+        assert !out.contains("quick")
+    }
+}

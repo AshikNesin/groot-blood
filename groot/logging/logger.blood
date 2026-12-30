@@ -1,0 +1,210 @@
+/// Structured logging. Code logs with `std.Log.info("Job done", [.Str("jobId", id)])`; this is
+/// what stands behind it.
+///
+/// A line is JSON in production and a short readable one in development:
+///
+///     {"level":"info","time":"2026-01-02T03:04:05.678Z","service":"todo","env":"production","jobId":"j1","msg":"Job done"}
+///
+/// - Info and below go to stdout, warnings and errors to stderr. `LOG_LEVEL` says how much.
+/// - A field named like a secret (`password`, `authorization`, ..) is written as `[REDACTED]`.
+/// - The fields of an open `std.Log.span` go on every line logged inside it. The server opens
+///   one around each request, so every line of a request has its `reqId`.
+/// - The same lines go to an OTLP collector when one is configured: see [[groot.logging.Logs]].
+namespace groot.logging
+
+/// How lines look and which are written.
+pub struct Settings {
+    /// The least severe level written; `None` writes nothing.
+    pub level: Option<std.log.Level> = .Some(.Info),
+    /// A readable line instead of JSON.
+    pub pretty: bool = false,
+    /// Fields on every line. The readable form leaves them out.
+    pub base: Vec<log.OwnedField> = [],
+}
+
+/// The settings an app gets: `LOG_LEVEL`, readable outside production.
+pub fn Settings.from(env: groot.config.Env, config: groot.config.Config) -> Settings {
+    Settings {
+        level: level(config.log_level),
+        pretty: !env.is_production(),
+        base: [log.OwnedField.str("service", std.text.ascii_lower_str(config.app_name)), log.OwnedField.str("env", env.mode)],
+    }
+}
+
+priv fn Settings.lets(s: Settings, level: std.log.Level) -> bool {
+    match s.level { .Some(least) => log.level_at_least(level, least), .None => false }
+}
+
+/// A last look at every message and text field before it is written or exported. Provide your own
+/// layer to blank out secrets that can appear anywhere in a text.
+pub shareable service Scrubber default Scrubber.None {
+    fn scrub(text: str) -> str
+}
+
+pub layer Scrubber.None: Scrubber {
+    fn scrub(text: str) -> str { text.clone() }
+}
+
+/// An open span: the fields its job's lines get.
+priv struct Open { job: u64, id: std.log.SpanId, fields: Vec<log.OwnedField> }
+
+/// `std.Log` for an app: writes lines and hands them to `logs` for export.
+pub layer Logger(logs: Logs): std.Log needs { std.sys.Stdio, std.sys.Clock, Scrubber } {
+    let open: std.sync.Mutex<Vec<Open>> = std.sync.Mutex.new<Vec<Open>>([])
+    defer drop_open(move open)
+    let ids: log.SpanTracker.IdGenerator = new_ids()
+    let color: bool = on_terminal()
+
+    fn enabled(level: std.log.Level, _target: str) -> bool { logs.settings.lets(level) }
+
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if !logs.settings.lets(level) { return }
+        let all = logs.settings.base.clone()
+        let job = job()
+        std.sync.Mutex.with(open) { mut spans =>
+            for s in spans { if s.job == job { for f in s.fields { set(mut all, f.clone()) } } }
+        }
+        for i in 0..fields.len() { set(mut all, log.OwnedField.from_field(fields[i])) }
+        for f in mut all { hide(mut f) }
+        let text = Scrubber.scrub(msg)
+        let ms = groot.time.now_ms()
+        write(logs, line(logs.settings, color, ms, level, text, all), level)
+        offer(logs, ms, level, move text, move all)
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, parent: Option<std.log.SpanContext>, _name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        if logs.settings.level is .None { return .None }
+        let (meta, _) = ids.resolve(parent, .None, std.sys.Clock.now())
+        let own = log.own_fields(fields)
+        let job = job()
+        std.sync.Mutex.with(open) { mut spans => spans.push(Open { job, id: meta.ctx.span_id, fields: own.clone() }) }
+        .Some(meta.to_open())
+    }
+
+    fn end_span(move span: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let (ctx, _, _) = std.log.SpanOpen.into_parts(move span)
+        std.sync.Mutex.with(open) { mut spans => spans.retain { s => s.id != ctx.span_id } }
+    }
+}
+
+/// Writes lines and exports nothing: what the exporter itself logs with.
+priv layer Console(logs: Logs): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    let color: bool = on_terminal()
+    fn enabled(level: std.log.Level, _target: str) -> bool { logs.settings.lets(level) }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if !logs.settings.lets(level) { return }
+        let all = logs.settings.base.clone()
+        for i in 0..fields.len() { set(mut all, log.OwnedField.from_field(fields[i])) }
+        write(logs, line(logs.settings, color, groot.time.now_ms(), level, msg, all), level)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move span: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move span) }
+}
+
+priv fn on_terminal() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(1) }
+
+priv fn new_ids() -> log.SpanTracker.IdGenerator needs { std.sys.Clock } {
+    log.SpanTracker.IdGenerator.seeded(std.sys.Clock.wall().ns.to_u64(), std.sys.Clock.now())
+}
+
+priv fn drop_open(move open: std.sync.Mutex<Vec<Open>>) { let _ = std.sync.Mutex.into_inner(move open) }
+
+/// Who is running: forked work doesn't share its parent's spans.
+priv fn job() -> u64 {
+    let id = std.tasks.job_id()
+    if id != 0 { id } else { std.perf.thread_id() }
+}
+
+/// Adds `f`. A repeated key keeps its place and takes the new value.
+priv fn set(mut fields: Vec<log.OwnedField>, move f: log.OwnedField) {
+    for old in mut fields { if old.key == f.key { old.value = f.value.clone(); return } }
+    fields.push(move f)
+}
+
+priv const SECRETS: [str; 8] = ["password", "secret", "cvc", "cvv", "cardnumber", "totp", "otp", "authorization"]
+
+/// Whether a field called `key` holds a secret. For `headers.authorization` the last part counts.
+priv fn is_secret(key: str) -> bool {
+    let parts = std.text.split(key, ".")
+    let name = std.text.ascii_lower_str(parts[parts.len() - 1])
+    SECRETS.any { s => s == name }
+}
+
+priv fn hide(mut f: log.OwnedField) needs { Scrubber } {
+    if is_secret(f.key) { f.value = .Str("[REDACTED]") } else if f.value is .Str(s) { f.value = .Str(Scrubber.scrub(s)) }
+}
+
+priv fn write(logs: Logs, line: std.bytes.Bytes, level: std.log.Level) needs { std.sys.Stdio } {
+    // One line at a time. A closed pipe loses the line, not the app.
+    std.sync.Shared.with_mutex(logs.output) { mut _turn =>
+        let _ = if log.level_at_least(level, .Warn) { try std.sys.Stdio.write_err_bytes_no_sigpipe(line) } else { try std.sys.Stdio.write_out_no_sigpipe(line) }
+    }
+}
+
+priv fn line(s: Settings, color: bool, ms: i64, level: std.log.Level, msg: str, fields: Vec<log.OwnedField>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let time = groot.time.Time.at(ms).iso()
+    if s.pretty {
+        paint(mut out, color, "\u{1b}[2m", time[11..19])
+        out.push_byte(' ')
+        paint(mut out, color, tint(level), label(level))
+        out.push_byte(' ')
+        // Escape control characters: a message can hold text from a request.
+        for b in std.bytes.of_str(msg) { if b < 0x20 || b == 0x7f { std.json.push_escape_byte_with(mut out, b, true) } else { out.push_byte(b) } }
+        let extra = std.bytes.Bytes.new()
+        for f in fields {
+            if (s.base.any { b => b.key == f.key }) { continue }
+            if !extra.is_empty() { extra.push_byte(',') }
+            pair(mut extra, f)
+        }
+        if !extra.is_empty() { paint(mut out, color, "\u{1b}[2m", " {${extra.to_str() ?? ""}}") }
+    } else {
+        out.push_str("{\"level\":\"${level.as_str()}\",\"time\":\"$time\"")
+        for f in fields {
+            if f.key == "level" || f.key == "time" || f.key == "msg" { continue }
+            out.push_byte(',')
+            pair(mut out, f)
+        }
+        out.push_str(",\"msg\":")
+        std.json.push_str(mut out, msg)
+        out.push_byte('}')
+    }
+    out.push_byte('\n')
+    out
+}
+
+/// Appends `"key":value`.
+priv fn pair(mut out: std.bytes.Bytes, f: log.OwnedField) {
+    std.json.push_str(mut out, f.key)
+    out.push_byte(':')
+    match f.value {
+        .Str(s) => std.json.push_str(mut out, s),
+        .Int(n) => out.push_i64(n),
+        .Uint(n) => out.push_u64(n),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Float(x) => out.push_str(std.json.encode(x)),
+    }
+}
+
+priv fn paint(mut out: std.bytes.Bytes, color: bool, code: str, text: str) {
+    if color { out.push_str(code) }
+    out.push_str(text)
+    if color { out.push_str("\u{1b}[0m") }
+}
+
+priv fn label(level: std.log.Level) -> str {
+    match level { .Trace => "TRACE", .Debug => "DEBUG", .Info => "INFO ", .Warn => "WARN ", .Error => "ERROR" }
+}
+
+priv fn tint(level: std.log.Level) -> str {
+    match level { .Trace => "\u{1b}[90m", .Debug => "\u{1b}[36m", .Info => "\u{1b}[32m", .Warn => "\u{1b}[33m", .Error => "\u{1b}[31m" }
+}
+
+/// Logs how long `operation` took: debug up to a second, info up to five, a warning beyond.
+pub fn performance(operation: str, ms: u64) needs { std.Log } {
+    let level: std.log.Level = if ms > 5_000 { .Warn } else if ms > 1_000 { .Info } else { .Debug }
+    let duration = "${ms}ms"
+    std.Log.log(level, "", "Performance: $operation completed in ${ms}ms", [
+        .Str("type", "performance"), .Str("operation", operation), .Str("duration", duration),
+    ])
+}
