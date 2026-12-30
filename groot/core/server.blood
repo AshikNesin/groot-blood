@@ -22,6 +22,8 @@ pub layer groot.Background.None: groot.Background {
 /// Paths whose bodies may be as large as `max_upload_bytes`. Others take 1 MiB.
 priv const LARGE_BODIES: str = "/api/v1/storage/*path"
 priv const MAX_BODY: u64 = 1_048_576
+/// A key may hold a slash (`a%2Fb`), which `/*path` refuses.
+priv const SLASHED: str = "/api/v1/settings/{key}"
 
 priv struct Job { req: http.Request, reply: std.sync.Sink<http.Outcome> }
 
@@ -55,7 +57,8 @@ priv layer Front(max_upload: u64): http.Exchange {
         for m in methods {
             b.add_with_plan(m, "/*path", id + 1, .Worker { max_bytes: .Some(MAX_BODY) })?
             b.add_with_plan(m, LARGE_BODIES, id + 2, .Worker { max_bytes: .Some(max_upload + 65_536) })?
-            id += 2
+            b.add(m, SLASHED, id + 3, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker { max_bytes: .Some(MAX_BODY) } })?
+            id += 3
         }
     }
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -228,5 +231,5 @@ priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
 test "the reactor's own routes compile" {
     let b = http.RouterBuilder.new()
     provide { Front(1_000) } { http.Exchange.routes(mut b)? }
-    assert b.compile()?.len() == 13
+    assert b.compile()?.len() == 19
 }

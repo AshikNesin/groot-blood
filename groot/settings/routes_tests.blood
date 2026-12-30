@@ -1,0 +1,122 @@
+namespace groot.settings
+
+/// The kit alone, as an app.
+@derive(http.Api)
+pub service Site {
+    @http.mount(path: "/")
+    fn kit(mut r: http.At<groot.Kit.Http.Routes>) -> http.Response
+}
+
+pub layer Site.Live: Site needs { groot.Kit } {
+    fn kit(mut r: http.At<groot.Kit.Http.Routes>) -> http.Response { groot.Kit.Http.handle(mut r) }
+}
+
+priv const URL: str = "/api/v1/settings"
+
+test "settings: create, read, change, delete" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.Kit.Live, Site.Live, Site.Http.App } {
+                let me = groot.testing.sign_in()?
+                assert groot.testing.get(URL, me).body == r#"{"success":true,"data":[]}"#
+
+                let made = groot.testing.call(.Post, URL, me, r#"{"key":"  theme ","value":{"dark":true,"n":1.0},"metadata":{"description":"Look","extra":1},"unknown":2}"#)
+                assert made.status == 201
+                let s = made.data<Setting>()?
+                assert s.key == "theme" && s.value == r#"{"dark":true,"n":1.0}"#
+                assert s.metadata.description == .Some("Look") && s.metadata.updated_at.ms > 0
+
+                let again = groot.testing.call(.Post, URL, me, r#"{"key":"theme","value":1}"#)
+                assert again.status == 409 && again.code() == "CONFLICT"
+                assert again.body.contains("App Setting 'theme' already exists")
+                assert groot.testing.get("$URL/theme", me).data<Setting>()? == s
+
+                let changed = groot.testing.call(.Put, "$URL/theme", me, r#"{"value":null}"#)
+                assert changed.status == 200
+                assert changed.body.contains(r#""value":null"#)
+                assert changed.data<Setting>()?.metadata.description is .None
+
+                assert groot.testing.call(.Put, "$URL/a%2Fb", me, r#"{"value":"x"}"#).data<Setting>()?.key == "a/b"
+                let bare = groot.testing.call(.Put, "$URL/bare", me)
+                assert bare.status == 200 && !bare.body.contains("\"value\"")
+                let keys = groot.testing.get(URL, me).data<Vec<Setting>>()?.map { x => x.key.clone() }
+                assert keys == ["a/b", "bare", "theme"]
+
+                assert groot.testing.call(.Delete, "$URL/a%2Fb", me).status == 204
+                let gone = groot.testing.call(.Delete, "$URL/a%2Fb", me)
+                assert gone.status == 404 && gone.body.contains("App Setting 'a/b' not found")
+                assert groot.testing.get("$URL/nope", me).code() == "NOT_FOUND"
+            }
+        }
+    }
+}
+
+test "settings need a session" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.Kit.Live, Site.Live, Site.Http.App } {
+                assert groot.testing.get(URL).code() == "SESSION_INVALID"
+                assert groot.testing.get("$URL/x").status == 401
+                assert groot.testing.call(.Post, URL, "", r#"{"key":"x"}"#).status == 401
+                assert groot.testing.call(.Put, "$URL/x", "", "{}").status == 401
+                assert groot.testing.call(.Delete, "$URL/x").status == 401
+                assert groot.kv.entries("APP_SETTING:")?.is_empty()
+            }
+        }
+    }
+}
+
+test "every wrong field is named" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.Kit.Live, Site.Live, Site.Http.App } {
+                let me = groot.testing.sign_in()?
+                let cases: Vec<(str, str)> = [
+                    ("{}", r#"{"key":["Invalid input: expected string, received undefined"]}"#),
+                    ("", r#"{"key":["Invalid input: expected string, received undefined"]}"#),
+                    (r#"{"key":null}"#, r#"{"key":["Invalid input: expected string, received null"]}"#),
+                    (r#"{"key":5}"#, r#"{"key":["Invalid input: expected string, received number"]}"#),
+                    (r#"{"key":"  "}"#, r#"{"key":["Key is required"]}"#),
+                    (r#"{"key":"k","metadata":null}"#, r#"{"metadata":["Invalid input: expected object, received null"]}"#),
+                    (r#"{"key":"k","metadata":{"description":[]}}"#, r#"{"metadata.description":["Invalid input: expected string, received array"]}"#),
+                    ("[1]", r#"{"global":["Invalid input: expected object, received array"]}"#),
+                    ("true", r#"{"global":["Invalid input: expected object, received boolean"]}"#),
+                ]
+                for c in cases {
+                    let r = groot.testing.call(.Post, URL, me, c.0)
+                    assert r.status == 400 && r.code() == "VALIDATION_ERROR"
+                    assert r.body.contains("\"details\":${c.1}")
+                }
+                let both = groot.testing.call(.Post, URL, me, r#"{"metadata":1}"#)
+                assert both.body.contains("\"metadata\":[") && both.body.contains("\"key\":[")
+                assert groot.testing.get(URL, me).body.contains("\"data\":[]")
+            }
+        }
+    }
+}
+
+test "malformed bodies and paths are refused, not trapped on" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.Kit.Live, Site.Live, Site.Http.App } {
+                let me = groot.testing.sign_in()?
+                for bad in ["{", "nope", r#"{"key":"a"} x"#, std.text.repeat("[", 100_000), r#"{"key":"k","value":01}"#] {
+                    let r = groot.testing.call(.Post, URL, me, bad)
+                    assert r.body == r#"{"success":false,"error":{"code":"VALIDATION_ERROR","message":"Invalid JSON body"}}"#
+                }
+                for key in ["..", "a/../b", "v1.", "/x", "a\\\\b", "a\\u0000", "a\\n b"] {
+                    assert groot.testing.call(.Post, URL, me, "{\"key\":\"$key\"}").body.contains("\"key\":[\"Key can't hold")
+                }
+                for path in ["$URL/%ff", "$URL/%", "$URL/%zz", "$URL/%00"] {
+                    assert groot.testing.get(path, me).status >= 400
+                }
+                let big = groot.testing.call(.Put, "$URL/big", me, r#"{"value":123456789012345678901234567890.10}"#)
+                assert big.data<Setting>()?.value == "123456789012345678901234567890.10"
+            }
+        }
+    }
+}

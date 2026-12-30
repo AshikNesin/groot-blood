@@ -1,0 +1,98 @@
+/// App settings: a JSON value under a name, with an optional description and the time it was
+/// last written. They live in the `kv` table, and signed-in users edit them at `/settings`.
+///
+/// Code reads one as the type it expects:
+///
+/// ```
+/// let limit = groot.settings.value<i64>("daily-limit")? ?? 10
+/// ```
+///
+/// Anyone signed in can read every setting, so keep API keys in the environment instead.
+namespace groot.settings
+
+priv const PREFIX: str = "APP_SETTING:"
+
+/// One setting. `value` is JSON text, `""` when the setting has none.
+@derive(std.Json, Eq, Show)
+pub struct Setting {
+    pub key: str,
+    @std.Json(raw: true, omit_empty: true) pub value: str = "",
+    pub metadata: Metadata = Metadata {},
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Metadata {
+    @std.Json(omit_empty: true) pub description: Option<str> = .None,
+    pub updated_at: groot.time.Time = groot.time.Time.at(0),
+}
+
+/// What a caller may write: a value as JSON text (`""` for none), and a description.
+@derive(Eq, Show)
+pub struct Input { pub value: str = "", pub description: Option<str> = .None }
+
+/// `value` as an [[Input]].
+pub fn Input.of<T: std.Json>(value: T, description: str = "") -> Input {
+    Input { value: std.json.encode(value), description: if description.is_empty() { .None } else { .Some(description.clone()) } }
+}
+
+/// The setting under `key`, or a 404.
+pub fn get(key: str) -> Setting needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    find(key)? ?? fail missing(key)
+}
+
+/// The setting under `key`, if there is one.
+pub fn find(key: str) -> Option<Setting> needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    groot.kv.get<Setting>("$PREFIX$key") catch { e => fail groot.api.db(e) }
+}
+
+/// The value of `key` as a `T`: `None` when the setting is missing or holds no value.
+/// A value that isn't a `T` fails, and the log names the setting.
+pub fn value<T: std.Json>(key: str) -> Option<T> needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    let .Some(found) = find(key)? else { return .None }
+    if found.value.is_empty() { return .None }
+    .Some(std.json.decode<T>(found.value) catch { e => fail groot.api.internal("setting \"$key\": $e") })
+}
+
+/// Every setting, by key.
+pub fn all() -> Vec<Setting> needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    let out: Vec<Setting> = []
+    for e in groot.kv.entries(PREFIX) catch { e => fail groot.api.db(e) } {
+        out.push(std.json.decode<Setting>(e.value) catch { bad => fail groot.api.internal("setting \"${e.key}\": $bad") })
+    }
+    out
+}
+
+/// Writes a new setting. A key that is taken is a 409 and stays as it was.
+pub fn create(key: str, input: Input) -> Setting needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    let made = setting(key, input)
+    let added = groot.kv.add("$PREFIX$key", made, 0) catch { e => fail groot.api.db(e) }
+    if !added { fail groot.api.conflict("App Setting '$key' already exists") }
+    std.Log.info("App setting created", [.Str("key", key.clone())])
+    made
+}
+
+/// Writes a setting, replacing the one that is there. A description left out is removed.
+pub fn put(key: str, input: Input) -> Setting needs { sql.Db, std.sys.Clock, std.Log } fails { http.Answered } {
+    let made = setting(key, input)
+    groot.kv.set("$PREFIX$key", made, 0) catch { e => fail groot.api.db(e) }
+    std.Log.info("App setting updated", [.Str("key", key.clone())])
+    made
+}
+
+/// Removes a setting, or answers 404.
+pub fn delete(key: str) needs { sql.Db, std.Log } fails { http.Answered } {
+    let gone = groot.kv.delete("$PREFIX$key") catch { e => fail groot.api.db(e) }
+    if !gone { fail missing(key) }
+    std.Log.info("App setting deleted", [.Str("key", key.clone())])
+}
+
+priv fn setting(key: str, input: Input) -> Setting needs { std.sys.Clock } {
+    Setting {
+        key: key.clone(),
+        value: input.value.clone(),
+        metadata: Metadata { description: input.description.clone(), updated_at: groot.time.Time.at(groot.time.now_ms()) },
+    }
+}
+
+priv fn missing(key: str) -> http.Answered { groot.api.not_found("App Setting '$key' not found") }

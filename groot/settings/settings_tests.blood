@@ -1,0 +1,57 @@
+namespace groot.settings
+
+@derive(std.Json, Eq, Show)
+priv struct Limits { daily: i64, tags: Vec<str> }
+
+priv const DAY: i64 = 86_400_000_000_000
+
+test "code writes and reads typed values" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+            let _ = groot.db.migrate([])?
+            assert value<i64>("daily-limit")? is .None
+            let _ = put("daily-limit", Input.of(25i64, "Uploads a day"))?
+            assert value<i64>("daily-limit")? == .Some(25)
+            assert get("daily-limit")?.metadata.description == .Some("Uploads a day")
+
+            let _ = put("limits", Input.of(Limits { daily: 3, tags: ["a"] }))?
+            assert value<Limits>("limits")? == .Some(Limits { daily: 3, tags: ["a"] })
+
+            let _ = put("empty", Input {})?
+            assert value<i64>("empty")? is .None
+            assert find("empty")? is .Some(_)
+
+            let wrong = try value<i64>("limits")
+            let .Err(http.Answered { answer }) = wrong else { assert false; return }
+            assert answer.status == 500
+        }
+    }
+}
+
+test "settings are stored under APP_SETTING, in groot's form" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 20_000 * DAY + 7_000_000 })
+            provide { sql.sqlite.Memory } {
+                let _ = groot.db.migrate([])?
+                let _ = create("site", Input { value: r#"{"b":1.50,"a":[]}"#, description: .Some("Site") })?
+                assert groot.kv.get_text("APP_SETTING:site")? == .Some(r#"{"key":"site","value":{"b":1.50,"a":[]},"metadata":{"description":"Site","updatedAt":"2024-10-04T00:00:00.007Z"}}"#)
+                groot.kv.set("other", "not a setting", 0)?
+                assert all()?.len() == 1
+            }
+        }
+    }
+}
+
+test "a damaged row is a 500, not a trap" {
+    provide { std.sys.Host, std.Log.Null } {
+        provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+            let _ = groot.db.migrate([])?
+            groot.kv.set_text("APP_SETTING:bad", "{", 0)?
+            let one = try get("bad")
+            let .Err(http.Answered { answer }) = one else { assert false; return }
+            assert answer.status == 500
+            assert (try all()) is .Err(_)
+        }
+    }
+}
