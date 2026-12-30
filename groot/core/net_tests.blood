@@ -1,0 +1,17 @@
+namespace groot.net
+
+test "a client can't pick its own address when the proxy adds a line" {
+    provide { std.sys.Host, crypto.Unaudited, std.Log.Null } {
+        provide { groot.testing.Conf, sql.sqlite.Memory, groot.ratelimit.Limiter.Memory } {
+            let _ = groot.db.migrate([])?
+            provide { groot.testing.Kit, groot.Kit.Http.App } {
+                let last: u16 = 0
+                for i in 0..21 {
+                    let lines = "X-Forwarded-For: 9.9.9.$i\r\nx-forwarded-for: 203.0.113.7"
+                    last = groot.testing.call(.Post, "/api/v1/auth/login", lines, r#"{"email":"a@example.com","password":"nope"}"#).status
+                }
+                assert last == 429
+            }
+        }
+    }
+}

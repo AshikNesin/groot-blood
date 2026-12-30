@@ -44,7 +44,24 @@ pub fn Cidr.contains(c: Cidr, ip: http.Ip) -> bool {
 pub fn client_address(req: http.Request) -> str needs { groot.Conf } {
     let trusted = groot.Conf.env().trusted_proxies
     if trusted.is_empty() { return "direct" }
-    client_address_in(req.header("X-Forwarded-For") ?? "", trusted)
+    client_address_in(all_values(req, "x-forwarded-for"), trusted)
+}
+
+/// Every line of header `name` (lowercase), joined with commas. A proxy may add its own line
+/// below the one the client sent.
+priv fn all_values(req: http.Request, name: str) -> str {
+    let at = req.head.headers
+    let rx = req.rx.view_of()
+    let from = at.off.to_u64()
+    let to = from + at.len.to_u64()
+    if to > rx.len { return "" }
+    let lines = std.text.from_utf8_lossy(rx[from..to])
+    let out: Vec<str> = []
+    for line in std.text.split(lines, "\r\n") {
+        let pair = std.text.split_once(line, ":") ?? continue
+        if std.text.ascii_lower_str(pair.before) == name { out.push(pair.after.clone()) }
+    }
+    std.text.join(out, ",")
 }
 
 priv fn client_address_in(forwarded: str, trusted: [Cidr]) -> str {

@@ -46,7 +46,7 @@ pub fn save_report(id: i64, pdf: [u8]) needs { groot.storage.Store } fails { gro
 
 ## Good to know
 
-- **Memory:** a request and its answer are held in memory. One answer carries 256 MiB at most, or `max_upload_bytes` if that is more. A larger file needs `Range`, and a larger ZIP is a 413. Making a ZIP takes twice its size for a moment.
+- **Memory:** a request and its answer are held in memory, so an upload is refused before its body is read unless the sender is signed in. One answer carries 256 MiB at most, or `max_upload_bytes` if that is more. A larger file needs `Range`, and a larger ZIP is a 413. Making a ZIP takes twice its size for a moment.
 - **ZIPs from S3** fetch one file after another, so thousands of files take a while.
 - **On disk**, symbolic links are ignored, and a file's type comes from its name. Let only the app write to the folder.
 - **Folders** exist while something is in them. An empty one holds a `.keep` file.

@@ -19,8 +19,7 @@ pub layer groot.Background.None: groot.Background {
     fn run(_stop: std.sync.WaitFlag) {}
 }
 
-/// Paths whose bodies may be as large as `max_upload_bytes`. Others take 1 MiB.
-priv const LARGE_BODIES: str = "/api/v1/storage/*path"
+/// The largest body outside `upload_paths` and the MCP endpoint.
 priv const MAX_BODY: u64 = 1_048_576
 /// The MCP endpoint's allowance. It refuses more than 4 MiB itself, in its own format.
 priv const MAX_MCP_BODY: u64 = 4_194_304 + 65_536
@@ -48,22 +47,38 @@ priv layer Bridge(jobs: std.sync.Sink<Job>): http.WorkerHandler {
 
 priv const HEALTH: u32 = 1
 
-/// What the reactor does itself.
-priv layer Front(max_upload: u64, slashed: view Vec<str>, mcp_path: str): http.Exchange needs { groot.Streams } {
+/// Routes from this id on take a large body.
+priv const LARGE: u32 = 10_000
+
+/// What the reactor does itself: `/health`, and how large a body each path may send. A path here
+/// needs every method, because it hides `/*path`.
+priv layer Front(config: view groot.config.Config): http.Exchange needs { groot.Streams, sql.Db, crypto.Crypto, std.sys.Clock, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
         let methods: Vec<http.Method> = [.Get, .Post, .Put, .Patch, .Delete, .Options]
         let id = HEALTH
         for m in methods {
             b.add_with_plan(m, "/*path", id + 1, .Worker { max_bytes: .Some(MAX_BODY) })?
-            b.add_with_plan(m, LARGE_BODIES, id + 2, .Worker { max_bytes: .Some(max_upload + 65_536) })?
+            b.add_with_plan(m, config.mcp.path, id + 2, .Worker { max_bytes: .Some(MAX_MCP_BODY) })?
             id += 2
-            for path in slashed {
+            for path in config.slashed_paths {
                 id += 1
                 b.add(m, path, id, http.RoutePolicy { encoding: .Encoded, body_plan: .Worker { max_bytes: .Some(MAX_BODY) } })?
             }
+            for path in config.upload_paths {
+                id += 1
+                let large = m is .Post || m is .Put
+                b.add_with_plan(m, path, if large { LARGE + id } else { id }, .Worker { max_bytes: .Some(if large { config.max_upload_bytes + 65_536 } else { MAX_BODY }) })?
+            }
         }
-        b.add_with_plan(.Post, mcp_path, id + 1, .Worker { max_bytes: .Some(MAX_MCP_BODY) })?
+    }
+    /// Only someone signed in may send a large body: it is held in memory.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id < LARGE || meta.route_id == http.NO_ROUTE { return .Proceed }
+        let _ = groot.auth.require(req) catch {
+            http.Answered { answer } => return .Reply(groot.api.envelope(move answer).with_header("Connection", "close")),
+        }
+        .Proceed
     }
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { groot.Streams.pull(flight.raw(), mut out) }
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -90,13 +105,14 @@ priv layer StopOnSignal(signals: view std.sys.SignalWatcher): http.Ticker needs 
 /// Serves the app until SIGINT or SIGTERM, then finishes the requests it has.
 pub fn run() needs {
     http.App, groot.Conf, groot.Background, groot.Streams, sql.Db, std.Log, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks, http.Client, crypto.Crypto,
 } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let env = groot.Conf.env()
     let config = groot.Conf.config()
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer close_signals(move signals)
-    let listener = http.listen_on(if env.host == "127.0.0.1" { http.LOOPBACK } else { http.ANY_ADDR }, env.port)?
+    let addr = if http.parse_ip(env.host) is .Some(.V4 { addr }) { addr } else { http.LOOPBACK }
+    let listener = http.listen_on(addr, env.port)?
     defer std.sys.Net.close_quiet(move listener)
 
     // Compile once here so a route conflict stops the start, not the first request.
@@ -123,8 +139,12 @@ pub fn run() needs {
             // Last: Blood 0.0.27 can refuse to build a `fork` that follows a loop of them.
             for _ in 0..config.workers { workers.push_linear(fork { work(jobs) }) }
             std.Log.info("listening", [.Str("url", env.origin), .Uint("port", env.port.to_u64())])
-            provide { http.WorkerLane.FromPool(pool), Front(config.max_upload_bytes, config.slashed_paths, config.mcp.path.clone()), StopOnSignal(signals) } {
-                let options = http.ServeOptions { tick_ms: .Some(250), config: http.Config { max_body: config.max_upload_bytes + 65_536 } }
+            provide { http.WorkerLane.FromPool(pool), Front(config), StopOnSignal(signals) } {
+                let options = http.ServeOptions {
+                    tick_ms: .Some(250),
+                    // A slow upload may take ten minutes, but not pause for half a minute.
+                    config: http.Config { max_body: config.max_upload_bytes + 65_536, idle_ms: 600_000, read_progress_ms: 30_000 },
+                }
                 http.serve_exchange_on(listener, options) catch {
                     std.sys.IoError { kind, .. } => std.Log.error("server stopped", [.Str("error", std.text.show(kind))]),
                     http.RouteConflict.DuplicateRouteId { .. } => std.Log.error("server stopped", [.Str("error", "duplicate route id")]),
@@ -263,14 +283,18 @@ priv fn inner(router: http.Router, path: str, mut req: http.Request) -> http.Res
 
 priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move w) }
 
-test "the reactor's own routes compile" {
+test "the reactor's own routes" {
     let b = http.RouterBuilder.new()
-    let slashed: Vec<str> = ["/api/v1/jobs/schedule/{name}", "/api/v1/settings/{key}"]
-    provide { std.sys.Clock.Test, groot.Streams.Memory, Front(1_000, slashed, "/mcp") } { http.Exchange.routes(mut b)? }
+    let config = groot.config.Config.default(groot.config.Env { mode: "test" })
+    provide { std.sys.Clock.Test, std.Log.Null, crypto.Unaudited, std.sys.Random.Fixed, sql.sqlite.Memory, groot.Streams.Memory, Front(config) } { http.Exchange.routes(mut b)? }
     let router = b.compile()?
-    assert router.len() == 26
-    // The names in `slashed_paths` may hold a slash. Elsewhere that is refused.
     let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
-    assert router.match_bytes(.Delete, b"/api/v1/jobs/schedule/a%2Fb", mut spans) is .Found { .. }
+    let methods: Vec<http.Method> = [.Get, .Post, .Put, .Patch, .Delete, .Options]
+    for m in methods {
+        for path in ["/", "/login", "/mcp", "/api/v1/storage/files/upload", "/api/v1/settings/a%2Fb", "/api/v1/jobs/schedule/a%2Fb"] {
+            assert router.match_bytes(m, std.bytes.of_str(path), mut spans) is .Found { .. }
+        }
+    }
+    // Only `slashed_paths` may hold an escaped slash.
     assert router.match_bytes(.Delete, b"/api/v1/jobs/a%2Fb", mut spans) is .NotFound
 }
